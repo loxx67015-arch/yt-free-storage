@@ -6,21 +6,18 @@ namespace yt {
 
 class Encrypter {
 private:
-  int row, col;
-  cv::Mat frame;
-  cv::VideoWriter writer;
-
   yt::options options;
 
-  std::vector<bool> getJsonData();
-  void setMetadata();
-  void setFiledata();
-  void setData(bool data);
+  // Writes one video with one bit per pixel.
+  void encode(yt::options options);
 
 public:
   Encrypter();
   ~Encrypter();
 
+  // Encodes the input file into a video. When `options.verify` is set the
+  // result is decoded again and compared with the source; a video that does
+  // not restore the file is removed.
   void encrypt(yt::options options);
 };
 

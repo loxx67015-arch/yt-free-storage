@@ -1,0 +1,141 @@
+#include <yt-storage/format.h>
+
+#include <cstring>
+
+namespace {
+
+struct CrcTable {
+  unsigned int entries[256];
+
+  CrcTable() {
+    for (unsigned int i = 0; i < 256; i++) {
+      unsigned int c = i;
+      for (int k = 0; k < 8; k++) {
+        c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : (c >> 1);
+      }
+      entries[i] = c;
+    }
+  }
+};
+
+const CrcTable &crcTable() {
+  static const CrcTable table;
+  return table;
+}
+
+void putU64(unsigned char *out, uint64_t value) {
+  for (int i = 7; i >= 0; i--) {
+    out[i] = static_cast<unsigned char>(value & 0xFF);
+    value >>= 8;
+  }
+}
+
+uint64_t getU64(const unsigned char *in) {
+  uint64_t value = 0;
+  for (int i = 0; i < 8; i++) {
+    value = (value << 8) | in[i];
+  }
+  return value;
+}
+
+void putU32(unsigned char *out, unsigned int value) {
+  for (int i = 3; i >= 0; i--) {
+    out[i] = static_cast<unsigned char>(value & 0xFF);
+    value >>= 8;
+  }
+}
+
+unsigned int getU32(const unsigned char *in) {
+  unsigned int value = 0;
+  for (int i = 0; i < 4; i++) {
+    value = (value << 8) | in[i];
+  }
+  return value;
+}
+
+} // namespace
+
+unsigned int yt::format::crc32(const unsigned char *data, size_t size,
+                               unsigned int crc) {
+  const CrcTable &table = crcTable();
+  unsigned int value = crc ^ 0xFFFFFFFFu;
+  for (size_t i = 0; i < size; i++) {
+    value = table.entries[(value ^ data[i]) & 0xFF] ^ (value >> 8);
+  }
+  return value ^ 0xFFFFFFFFu;
+}
+
+void yt::format::Header::serialise(unsigned char *out) const {
+  std::memset(out, 0, HEADER_BYTES);
+  std::memcpy(out, MAGIC, 8);
+  out[8] = static_cast<unsigned char>(version);
+  out[9] = static_cast<unsigned char>(bitsPerPixel);
+  out[10] = static_cast<unsigned char>(eccParity);
+  out[11] = 0;
+  putU64(out + 12, dataBytes);
+  putU64(out + 20, codewords);
+  putU32(out + 28, checksum);
+
+  size_t length = fileName.size();
+  if (length > static_cast<size_t>(MAX_FILE_NAME)) {
+    length = MAX_FILE_NAME;
+  }
+  out[32] = static_cast<unsigned char>(length);
+  std::memcpy(out + 33, fileName.data(), length);
+
+  if (version >= 3) {
+    putU64(out + 128, audioBytes);
+    putU64(out + 136, audioCodewords);
+  }
+}
+
+bool yt::format::Header::parse(const unsigned char *in, size_t size) {
+  if (std::memcmp(in, MAGIC, 8) != 0) {
+    return false;
+  }
+
+  version = in[8];
+  if (version < 2 || version > VERSION) {
+    return false;
+  }
+  if (version >= 3 && size < static_cast<size_t>(HEADER_BYTES)) {
+    return false;
+  }
+
+  bitsPerPixel = in[9];
+  if (bitsPerPixel < 1 || bitsPerPixel > 4) {
+    return false;
+  }
+
+  eccParity = in[10];
+  if (eccParity > MAX_ECC_PARITY || (eccParity & 1) != 0) {
+    return false;
+  }
+
+  dataBytes = getU64(in + 12);
+  codewords = getU64(in + 20);
+  checksum = getU32(in + 28);
+
+  const size_t length =
+      in[32] > static_cast<unsigned char>(MAX_FILE_NAME) ? MAX_FILE_NAME
+                                                        : in[32];
+  fileName.assign(reinterpret_cast<const char *>(in + 33), length);
+  if (fileName.empty()) {
+    return false;
+  }
+
+  audioBytes = 0;
+  audioCodewords = 0;
+  if (version >= 3) {
+    audioBytes = getU64(in + 128);
+    audioCodewords = getU64(in + 136);
+  }
+  if (audioBytes > dataBytes) {
+    return false;
+  }
+  if (audioBytes > 0 && audioCodewords == 0) {
+    return false;
+  }
+
+  return true;
+}

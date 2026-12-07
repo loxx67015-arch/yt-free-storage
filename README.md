@@ -86,6 +86,22 @@ Execute the program:
 > - `WIDTH`: The width of the output video (defaults to `1920`)
 > - `HEIGHT`: The height of the output video (defaults to `1080`)
 > - `FPS`: The frames per second of the output video (defaults to `30`)
+> - `ECC`: Reed-Solomon parity bytes per 255-symbol block: `0`, `16`, `32` (default) or `64`
+> - `AUDIO`: Set to `0` to keep the whole payload in the picture and leave the audio track empty
+> - `VERIFY`: Set to `0` to skip decoding the produced video again (faster, no safety net)
+> - `YT_FFMPEG`: Path to the ffmpeg executable used to mux and extract the audio track
+
+## Windows GUI
+
+The same library ships with a native Windows GUI (`yt-storage-gui.exe`) built on the Win32 API, so nothing beyond OpenCV is needed.
+
+Download the prebuilt OpenCV Windows package ([opencv-4.10.0-windows.exe](https://github.com/opencv/opencv/releases)) and extract it into `third_party`, so that `third_party\opencv\build\x64\vc16` exists. Then run:
+
+```bat
+build-windows.bat
+```
+
+The build produces `build-win\Release\yt-storage-gui.exe` (GUI) and `build-win\Release\yt-storage.exe` (command line), with the OpenCV DLLs copied next to them. In the GUI choose the mode, the input file, the output video (or the folder the restored file goes to) and press **Начать**; progress and log output are shown in the window.
 
 ## Docker
 
@@ -123,13 +139,55 @@ For testing purposes, I've provided a sample file that you can decrypt post down
 
 ## Internal working
 
-Apart from the actual 0s and 1s, I need to store some (meta)data in the encrypted video file that can be used to decrypt it. For now, I am saving 3 things, namely, the name of the output file (post decryption), the total size of the original file (in bits) and the version of yt-storage used to encrypt the file (backwards compatibility is not guaranteed).
+### Video layout (format v2)
 
-I am saving this metadata as a json string in the first few bits of the video. Now, to properly read this metadata, I need to know how many bits to read. This is where the `metadata_size` comes in. It is the number of bits required to store the metadata, and occupies the first 16 bits of the first frame of the video.
+The video is a bit stream at one bit per pixel: every bit is a black or white pixel, so a frame of the chosen size carries `width * height` bits.
 
-The next `metadata_size` bits of the video are the metadata, which is essentially strigified json, which is parsed to obtain the metadata. The rest of the video is the actual data, which ends up in the decrypted file.
+The first 128 bytes of the first frame are a header, written one bit per pixel. It holds a magic marker, the format version, the bits per pixel, the parity size, the length of the original file, the number of Reed-Solomon codewords, a CRC32 of the original file and its name.
 
-After doing, I uploaded an encrypted file to YouTube and then download it in the resolution I had uploaded it in. Now obviously, the file is not going to be the same size as the original file, so, I was not able to decrypt it. Then, I introduced the concept of redundancy (still in its nascent phase now), where I duplicate the data `yt::REDUNDANCY` times while storing, which might explain the long dashes you see in the video. Similarly, while reading, I read the data `yt::REDUNDANCY` times and take the mode of the bits to get the original data. Essentially, this is a very basic form of error correction a.k.a. redundency for reliability.
+The payload follows the header: the file is split into 223-byte blocks, each block gets 32 parity bytes, and groups of 32 codewords are interleaved so neighbouring pixels belong to different codewords. A localised defect (a compression artefact, a damaged block, a re-encode) is therefore spread over the group instead of destroying one block.
+
+### The audio data track
+
+The tail of the file travels in the audio track as well. OpenCV cannot write audio, so the encoder shells out to `ffmpeg` (looked up through `YT_FFMPEG`, next to the executable, then `PATH`) to mux the picture with an AAC track.
+
+The audio channel is designed for a lossy codec: 32 sine carriers, 100 Hz apart, each simply switched on or off for 10 ms. Every carrier completes a whole number of cycles per symbol, so the waveform is zero on each symbol boundary and the symbols need no fade, which in turn keeps the 100 Hz grid exactly orthogonal. One symbol carries 32 bits, i.e. 400 bytes per second, and a carrier is detected by its energy, so the channel does not care about the phase, the exact waveform or the encoder's delay. The bits are whitened with a known mask, so about half of the carriers are active and the decoder derives its threshold from the loudest carrier of each symbol. A six-symbol preamble with a known on/off pattern gives the decoder the frame start with sample accuracy.
+
+The audio slice is Reed-Solomon protected and interleaved exactly like the picture. The header records how many bytes of the file live in the audio track, and the whole file is still covered by one CRC32, so a damaged audio track makes decoding fail loudly instead of returning wrong bytes.
+
+The capacity depends on the video duration, which depends on how much the picture carries: the encoder solves that dependency before writing, puts as much of the file into the audio track as fits and keeps the rest in the picture. Because the video bitrate is enormous compared with any codec-safe audio signal, the audio track adds a small amount relative to the picture (see the measurements below).
+
+Without `ffmpeg` the encoder logs a warning and stores everything in the picture, so the result is still complete.
+
+### What makes it fast and small
+
+- **Reed-Solomon instead of 7x repetition.** Format v1 stored every bit seven times, so almost 87% of the video was redundancy. RS(255, 223) adds 14% and still repairs up to 16 damaged symbols per block.
+- **Streaming.** The file is read in 8 KB stripes and frames are written as they fill up, so memory use does not grow with the input.
+- **Two threads.** One thread fills the next frame while another compresses the previous one.
+- **Automatic verification.** After writing, the encoder decodes the video it just produced and compares it with the source. If the payload does not come back, the broken video is deleted and the operation fails with the reason. `VERIFY=0` skips this check.
+
+### Measured here
+
+MPEG-4 part 2 through OpenCV, 1920x1080, 30 fps:
+
+| | v1 (7x repetition) | v2 (1 bit/px) |
+|---|---|---|
+| payload per frame | 37 KB | 226 KB |
+| frames for a 10 MB file | 270 | 45 |
+| video size for 10 MB | ~77 MB (computed from the layout) | 42.6 MB |
+| encode + verify | — | 3.3 s |
+
+With the audio track enabled (the default) the same 10 MB file comes out as 47 frames and 44.4 MB: the 446 bytes carried by the audio channel cost about 30 KB, or 0.07% of the file. With `AUDIO=0` the video is 44.39 MB, so the audio channel is effectively free.
+
+### Ideas that were tested and dropped
+
+- **16 levels per pixel (4 bits).** The quantiser of the stock encoder smears them: even at the highest quality setting most symbols came back wrong.
+- **Bits in the colour channels.** MPEG-4 uses 4:2:0 chroma, so both chroma planes together are subsampled to one sample per 2x2 block - at most +0.5 bit per pixel, and those samples are quantised harder than luma.
+- **Raw PCM in the audio track.** It would carry far more data, but every upload is re-encoded to AAC, which destroys sample-exact values. The data channel above is modulation that survives the re-encode.
+- **Tuning the encoder quality.** This OpenCV build ignores `VIDEOWRITER_PROP_QUALITY` for `mp4v` (files written at quality 1 and 95 are byte-identical), so the verification pass is what guards against a payload the codec cannot carry.
+
+> [!NOTE]
+> Videos written by version 0.1 (the old 7x repetition layout, including the sample video linked above) are still readable: the decrypter recognises the old magic and falls back to the 0.1 layout. Those videos carry no checksum, so the restored file cannot be verified.
 
 ## Future works
 

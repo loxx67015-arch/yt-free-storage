@@ -33,4 +33,6 @@
 
 # Folders
 build/
+build-win/
+third_party/
 .vscode/
