@@ -27,6 +27,16 @@ By default, 191 data bytes have 64 correction bytes. This can repair up to 32 da
 
 For the old 0.1 format, use **Download video** and local restore. Re-encoding on YouTube can damage data irreversibly. Keep a backup and test the restore after upload.
 
+## Password protection
+
+You can protect the file in the video with a password. The payload is XORed with a ChaCha20 keystream. The key comes from the password through PBKDF2-HMAC-SHA256 with a random salt.
+
+In the GUI, check **Require password** in the converter or library before you add a file. The program asks for the password, and the video is encrypted with it. If you restore a protected video from YouTube, or restore it locally, the program asks for the password.
+
+In the CLI, set the `PASSWORD` variable for mode 0 to encrypt with a password. For mode 1 or 2, set `PASSWORD` to skip the prompt. Without `PASSWORD`, the CLI asks for the password on the console only when the video is protected.
+
+When a password is set, the video header is version 5 (192 bytes) and holds the salt, the nonce and a key check. A video without a password keeps header version 4, and older videos still restore without a password.
+
 ## Description
 
 I read somewhere that if you upload a video to YouTube, it doesn't take up any space on your Google Drive. So, theoretically, you could zip up all the files you want to store on Google Drive, convert it into a video and upload it to YouTube, right?

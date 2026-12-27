@@ -18,14 +18,22 @@ namespace yt {
 // Version 4 interleaves the audio codewords across the whole track, so a burst
 // at the start of a lossy-encoded track (AAC encoder priming at low bitrates)
 // is spread over every codeword instead of destroying the first one.
+// Version 5 appends 48 bytes of password encryption data (flag, salt, nonce and
+// a key verifier). The payload bytes are XORed with a ChaCha20 keystream.
 namespace format {
 
-const int VERSION = 4;
+const int VERSION = 5;
 
-// Version 2 wrote 128 header bytes, version 3 appends 16.
+// Version 2 wrote 128 header bytes, version 3 appends 16, version 5 appends 48.
 const int HEADER_BYTES_V2 = 128;
 const int HEADER_BYTES = 144;
-const int HEADER_PIXELS = HEADER_BYTES * 8;
+const int HEADER_BYTES_V5 = 192;
+
+inline int headerBytesFor(int version) {
+  if (version >= 5) return HEADER_BYTES_V5;
+  if (version >= 3) return HEADER_BYTES;
+  return HEADER_BYTES_V2;
+}
 
 // "YTS2" followed by zeros.
 const char MAGIC[8] = {'Y', 'T', 'S', '2', '\0', '\0', '\0', '\0'};
@@ -54,16 +62,24 @@ struct Header {
   // Reed-Solomon codewords carry it.
   uint64_t audioBytes;
   uint64_t audioCodewords;
+  // Version 5: password protection. When `encrypted` is set, the payload is
+  // XORed with a ChaCha20 keystream and `salt`, `nonce` and `keyCheck` hold
+  // the parameters needed to derive the key again.
+  bool encrypted;
+  unsigned char salt[16];
+  unsigned char nonce[12];
+  unsigned char keyCheck[16];
 
   Header()
       : version(VERSION), bitsPerPixel(1), eccParity(32), dataBytes(0),
-        codewords(0), checksum(0), audioBytes(0), audioCodewords(0) {}
+        codewords(0), checksum(0), audioBytes(0), audioCodewords(0),
+        encrypted(false), salt{}, nonce{}, keyCheck{} {}
 
-  // Writes exactly HEADER_BYTES bytes.
+  // Writes headerBytesFor(version) bytes (the buffer must be large enough).
   void serialise(unsigned char *out) const;
-  // Returns false when the magic does not match. A version 2 header only needs
-  // HEADER_BYTES_V2 bytes, a version 3 header needs HEADER_BYTES.
-  bool parse(const unsigned char *in, size_t size = HEADER_BYTES);
+  // Returns false when the magic does not match. The needed size depends on
+  // the version byte; pass the whole header buffer.
+  bool parse(const unsigned char *in, size_t size = HEADER_BYTES_V5);
 };
 
 unsigned int crc32(const unsigned char *data, size_t size,

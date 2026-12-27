@@ -20,6 +20,7 @@
 #include <logger/log.h>
 
 #include <yt-storage/audio.h>
+#include <yt-storage/crypto.h>
 #include <yt-storage/ffmpeg.h>
 #include <yt-storage/format.h>
 #include <yt-storage/reed_solomon.h>
@@ -368,6 +369,23 @@ void yt::Encrypter::encode(yt::options options) {
       std::filesystem::path(this->options.inputFile).filename().string();
   header.fileName = fileName.substr(0, yt::format::MAX_FILE_NAME);
 
+  const bool locked = !this->options.password.empty();
+  header.version = locked ? 5 : 4;
+  yt::crypto::Cipher cipher;
+  if (locked) {
+    header.encrypted = true;
+    yt::crypto::randomBytes(header.salt, sizeof(header.salt));
+    yt::crypto::randomBytes(header.nonce, sizeof(header.nonce));
+    const auto key = yt::crypto::deriveKey(this->options.password, header.salt,
+                                           sizeof(header.salt));
+    const auto check = yt::crypto::verifier(key);
+    std::memcpy(header.keyCheck, check.data(), sizeof(header.keyCheck));
+    cipher = yt::crypto::Cipher(key, header.nonce);
+    logger::info("Password protection enabled (ChaCha20, PBKDF2-SHA256)");
+  }
+  const int headerBytes = yt::format::headerBytesFor(header.version);
+  const uint64_t headerPixels = static_cast<uint64_t>(headerBytes) * 8;
+
   // First pass: checksum, so the header can carry it.
   {
     std::ifstream source(this->options.inputFile, std::ios::binary);
@@ -404,7 +422,7 @@ void yt::Encrypter::encode(yt::options options) {
   };
   const auto framesFor = [&](uint64_t codewords) {
     const uint64_t totalPixels =
-        yt::format::HEADER_PIXELS + codewords * yt::format::RS_N * 8;
+        headerPixels + codewords * yt::format::RS_N * 8;
     return (totalPixels + pixelsPerFrame - 1) / pixelsPerFrame;
   };
   const auto audioSamplesFor = [&](uint64_t frames) {
@@ -461,7 +479,7 @@ void yt::Encrypter::encode(yt::options options) {
 
   const uint64_t encodedBytes = header.codewords * yt::format::RS_N;
   const uint64_t payloadPixels = encodedBytes * 8;
-  const uint64_t totalPixels = yt::format::HEADER_PIXELS + payloadPixels;
+  const uint64_t totalPixels = headerPixels + payloadPixels;
   const uint64_t frames =
       (totalPixels + pixelsPerFrame - 1) / pixelsPerFrame;
 
@@ -484,9 +502,9 @@ void yt::Encrypter::encode(yt::options options) {
 
   FramePacker packer(pipeline, width, height, header.bitsPerPixel, packed);
 
-  unsigned char rawHeader[yt::format::HEADER_BYTES];
+  unsigned char rawHeader[yt::format::HEADER_BYTES_V5];
   header.serialise(rawHeader);
-  packer.putHeaderBits(rawHeader, yt::format::HEADER_BYTES);
+  packer.putHeaderBits(rawHeader, static_cast<size_t>(headerBytes));
 
   std::ifstream source(this->options.inputFile, std::ios::binary);
   if (!source.is_open()) {
@@ -531,6 +549,7 @@ void yt::Encrypter::encode(yt::options options) {
         if (static_cast<size_t>(source.gcount()) != toRead) {
           fail("Could not read " + this->options.inputFile);
         }
+        cipher.apply(processed, stripeData.data(), toRead);
         processed += toRead;
       }
       // Keep zero padding inside a partial codeword for recovery, but avoid
@@ -594,6 +613,7 @@ void yt::Encrypter::encode(yt::options options) {
     if (static_cast<uint64_t>(tail.gcount()) != header.audioBytes) {
       fail("Could not read " + this->options.inputFile);
     }
+    cipher.apply(videoBytes, data.data(), data.size());
 
     std::vector<unsigned char> audioCodewords(
         static_cast<size_t>(header.audioCodewords) * yt::format::RS_N);
@@ -666,6 +686,7 @@ void yt::Encrypter::encrypt(yt::options options) {
     yt::options check;
     check.inputFile = this->options.outputFile;
     check.verifyOnly = true;
+    check.password = this->options.password;
     if (report) {
       check.progress = [report](int percent) {
         report(95 + percent * 5 / 100);

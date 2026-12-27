@@ -40,6 +40,7 @@
 #define WM_APP_LOG (WM_APP + 3)
 #define WM_APP_LIB_DONE (WM_APP + 4)
 #define WM_APP_LIB_PROGRESS (WM_APP + 5)
+#define WM_APP_PROMPT_PASSWORD (WM_APP + 6)
 
 enum {
   IDC_MODE_ENC = 1000,
@@ -59,7 +60,7 @@ enum {
   IDC_PROGRESS,
   IDC_LOG,
   IDC_STATUS,
-  IDC_CLEAR_LOG, IDC_COPY_LOG, IDC_CANCEL, IDC_COMPACT
+  IDC_CLEAR_LOG, IDC_COPY_LOG, IDC_CANCEL, IDC_COMPACT, IDC_PASSWORD
 };
 
 enum {
@@ -94,6 +95,7 @@ static HWND g_fps = nullptr;
 static HWND g_eccCombo = nullptr;
 static HWND g_audioCheck = nullptr;
 static HWND g_compact = nullptr;
+static HWND g_passwordCheck = nullptr;
 
 static bool CompactVideo() {
   return SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 2;
@@ -344,7 +346,7 @@ static void EnableControls(bool enable) {
   HWND controls[] = {g_modeEnc,   g_modeDec,     g_input,  g_browseInput,
                      g_video,    g_browseVideo, g_outDir, g_browseOutDir,
                      g_width,    g_height,      g_fps,    g_eccCombo,
-                     g_audioCheck, g_compact, g_start};
+                     g_audioCheck, g_compact, g_passwordCheck, g_start};
   for (HWND control : controls) {
     if (control != nullptr) {
       EnableWindow(control, state);
@@ -363,8 +365,32 @@ static void EnableControls(bool enable) {
     EnableWindow(g_fps, encrypt);
     EnableWindow(g_eccCombo, encrypt);
     EnableWindow(g_compact, encrypt);
+    EnableWindow(g_passwordCheck, encrypt);
     EnableWindow(g_audioCheck, encrypt && !CompactVideo());
   }
+}
+
+static bool PromptText(HWND owner, const wchar_t *caption,
+                       const wchar_t *label, std::wstring &out,
+                       const std::wstring &initial = std::wstring(),
+                       bool secret = false);
+
+static bool AskPassword(HWND owner, const wchar_t *caption,
+                        const wchar_t *label, std::wstring &out) {
+  return PromptText(owner, caption, label, out, std::wstring(), true);
+}
+
+// Runs the password dialog on the window thread and waits for the answer.
+// Safe to call from a worker thread: SendMessage blocks until the window
+// thread has filled `reply`.
+static std::string AskPasswordFromWorker() {
+  if (!IsWindow(g_main)) {
+    return std::string();
+  }
+  std::wstring reply;
+  SendMessageW(g_main, WM_APP_PROMPT_PASSWORD, 0,
+               reinterpret_cast<LPARAM>(&reply));
+  return ToAnsi(reply);
 }
 
 static int ComboValue(HWND combo, const int *values, int count,
@@ -428,6 +454,19 @@ static void StartJob() {
   options->height = 0;
   options->fps = 0;
   options->inputFile = ToAnsi(inputPath);
+  if (encrypt && SendMessageW(g_passwordCheck, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+    std::wstring password;
+    if (!AskPassword(g_main, L"Password protection",
+                     L"Enter a password for the video:", password)) {
+      delete options;
+      SetStatus(L"Password is required for encryption");
+      return;
+    }
+    options->password = ToAnsi(password);
+  }
+  if (!encrypt) {
+    options->requestPassword = [] { return AskPasswordFromWorker(); };
+  }
   options->progress = [](int percent) {
     if (percent % 5 == 0) logger::info("Progress: " + std::to_string(percent) + "%");
     PostMessageW(g_main, WM_APP_PROGRESS, static_cast<WPARAM>(percent), 0);
@@ -607,6 +646,16 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
   case WM_APP_LOG:
     DrainLog();
     break;
+  case WM_APP_PROMPT_PASSWORD: {
+    auto *reply = reinterpret_cast<std::wstring *>(lParam);
+    std::wstring password;
+    if (reply != nullptr &&
+        AskPassword(g_main, L"Password required",
+                    L"Enter the password for this video:", password)) {
+      *reply = password;
+    }
+    return 0;
+  }
   case WM_APP_DONE: {
     DrainLog();
     if (g_thread != nullptr) {
@@ -823,7 +872,7 @@ static std::wstring ReadClipboardText(HWND owner) {
 
 static bool PromptText(HWND owner, const wchar_t *caption,
                        const wchar_t *label, std::wstring &out,
-                       const std::wstring &initial = std::wstring()) {
+                       const std::wstring &initial, bool secret) {
   WNDCLASSW windowClass;
   ZeroMemory(&windowClass, sizeof(windowClass));
   windowClass.lpfnWndProc = PromptProc;
@@ -848,7 +897,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
                                       nullptr);
   g_promptEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initial.c_str(),
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-                                     ES_AUTOHSCROLL,
+                                     ES_AUTOHSCROLL | (secret ? ES_PASSWORD : 0),
                                  16, 40, 430, 26, window,
                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(1000)),
                                  g_inst, nullptr);
@@ -907,6 +956,7 @@ struct library_job {
   int ecc = 64;
   bool audio = false;
   bool compactMp4 = false;
+  std::string password;
 };
 
 static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
@@ -927,6 +977,7 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       options.eccParity = job->ecc;
       options.useAudio = job->audio;
       options.compactMp4 = job->compactMp4;
+      options.password = job->password;
       options.progress = [](int percent) {
         PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
         if (percent % 5 == 0) logger::info("Encode/verify: " + std::to_string(percent) + "%");
@@ -950,6 +1001,7 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       yt::options options;
       options.inputFile = job->file;
       options.outputDir = job->output;
+      options.requestPassword = [] { return AskPasswordFromWorker(); };
       options.progress = [](int percent) {
         PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
         auto *text = new std::wstring(L"Restoring file: " +
@@ -1099,6 +1151,16 @@ static void LibraryCommand(int id) {
     job->ecc = ComboValue(g_eccCombo, eccValues, 4, 0);
     job->compactMp4 = SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 1;
     job->audio = !CompactVideo() && SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (SendMessageW(g_passwordCheck, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+      std::wstring password;
+      if (!AskPassword(g_libWindow, L"Password protection",
+                       L"Enter a password for the video:", password)) {
+        delete job;
+        SetLibStatus(L"Password is required for encryption");
+        break;
+      }
+      job->password = ToAnsi(password);
+    }
     StartLibraryJob(job, L"Encrypting file into video…");
     break;
   }
@@ -1346,8 +1408,12 @@ static void BuildUi() {
                           WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 16, 40,
                           150, 20, IDC_MODE_ENC);
   g_modeDec = MakeControl(L"BUTTON", L"Video → file",
-                          WS_TABSTOP | BS_AUTORADIOBUTTON, 170, 40, 300, 20,
+                          WS_TABSTOP | BS_AUTORADIOBUTTON, 170, 40, 250, 20,
                           IDC_MODE_DEC);
+  g_passwordCheck = MakeControl(L"BUTTON", L"Require password",
+                                WS_TABSTOP | BS_AUTOCHECKBOX, 436, 39, 200, 22,
+                                IDC_PASSWORD);
+  SendMessageW(g_passwordCheck, BM_SETCHECK, BST_UNCHECKED, 0);
 
   // Input file
   MakeControl(L"STATIC", L"Input file:", SS_LEFT, 16, 72, 150, 20, -1);

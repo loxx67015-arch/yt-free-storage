@@ -26,6 +26,7 @@ find_package(OpenCV REQUIRED)
 
 set(YT_SOURCES
   src/audio.cpp
+  src/crypto.cpp
   src/decrypter.cpp
   src/encrypter.cpp
   src/ffmpeg.cpp

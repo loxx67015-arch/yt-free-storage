@@ -16,6 +16,7 @@
 #include <logger/log.h>
 
 #include <yt-storage/audio.h>
+#include <yt-storage/crypto.h>
 #include <yt-storage/ffmpeg.h>
 #include <yt-storage/format.h>
 #include <yt-storage/reed_solomon.h>
@@ -385,8 +386,9 @@ void yt::Decrypter::decrypt(yt::options &options) {
                std::to_string(height) + ". Reading yt-storage header");
 
   // Header: one bit per pixel, always. Version 2 header is 128 bytes; version
-  // 3 appends 16 more, read only once the version byte says so.
-  unsigned char rawHeader[yt::format::HEADER_BYTES];
+  // 3 appends 16 more and version 5 another 48, read once the version byte
+  // says so.
+  unsigned char rawHeader[yt::format::HEADER_BYTES_V5];
   std::memset(rawHeader, 0, sizeof(rawHeader));
   int headerBits = yt::format::HEADER_BYTES_V2 * 8;
   for (int i = 0; i < headerBits; i++) {
@@ -399,9 +401,13 @@ void yt::Decrypter::decrypt(yt::options &options) {
   }
 
   const int version = rawHeader[8];
-  size_t headerBytes = yt::format::HEADER_BYTES_V2;
-  if (version >= 3) {
-    headerBits = (yt::format::HEADER_BYTES - yt::format::HEADER_BYTES_V2) * 8;
+  const size_t headerBytes = static_cast<size_t>(
+      version >= 2 && version <= yt::format::VERSION
+          ? yt::format::headerBytesFor(version)
+          : yt::format::HEADER_BYTES_V2);
+  if (headerBytes > static_cast<size_t>(yt::format::HEADER_BYTES_V2)) {
+    headerBits = static_cast<int>(
+        (headerBytes - yt::format::HEADER_BYTES_V2) * 8);
     for (int i = 0; i < headerBits; i++) {
       int symbol = 0;
       if (!sampler.nextSymbol(1, symbol)) {
@@ -411,7 +417,6 @@ void yt::Decrypter::decrypt(yt::options &options) {
       rawHeader[bit / 8] = static_cast<unsigned char>(
           (rawHeader[bit / 8] << 1) | (symbol & 1));
     }
-    headerBytes = yt::format::HEADER_BYTES;
   }
 
   yt::format::Header header;
@@ -428,6 +433,27 @@ void yt::Decrypter::decrypt(yt::options &options) {
   logger::info("Header v" + std::to_string(header.version) +
                ", blocks: " + std::to_string(header.codewords) +
                ", bits/pixel: " + std::to_string(header.bitsPerPixel));
+
+  yt::crypto::Cipher cipher;
+  if (header.encrypted) {
+    std::string password = this->options.password;
+    if (password.empty() && this->options.requestPassword) {
+      password = this->options.requestPassword();
+    }
+    if (password.empty()) {
+      fail("This video is password protected. Enter the password to restore it.");
+    }
+    const auto key = yt::crypto::deriveKey(password, header.salt,
+                                           sizeof(header.salt));
+    const auto check = yt::crypto::verifier(key);
+    if (std::memcmp(check.data(), header.keyCheck, sizeof(header.keyCheck)) !=
+        0) {
+      fail("Wrong password");
+    }
+    cipher = yt::crypto::Cipher(key, header.nonce);
+    this->options.password = password;
+    logger::info("Password accepted, decrypting payload");
+  }
   yt::ReedSolomon rs(header.eccParity);
   const int dataPerCodeword = rs.dataLength();
 
@@ -572,6 +598,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
       } else {
         repairedSymbols += static_cast<uint64_t>(repaired);
       }
+      cipher.apply(written, data, count);
       if (writeOutput) {
         output.write(reinterpret_cast<const char *>(data),
                      static_cast<std::streamsize>(count));
@@ -665,6 +692,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
       const uint64_t remaining = header.audioBytes - audioWritten;
       const size_t count = static_cast<size_t>(
           std::min<uint64_t>(dataPerCodeword, remaining));
+      cipher.apply(videoBytes + audioWritten, tail.data(), count);
       if (writeOutput) {
         output.write(reinterpret_cast<const char *>(tail.data()),
                      static_cast<std::streamsize>(count));

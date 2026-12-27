@@ -23,6 +23,17 @@ int main(int argc, char **argv) {
   }
 
   options.outputDir = envOr("OUTPUT_DIR");
+  options.password = envOr("PASSWORD");
+  if (options.password.empty() && mode != 0) {
+    // Restore prompt: ask on the console only when the video is protected.
+    options.requestPassword = [] {
+      std::cerr << "Video password: " << std::flush;
+      std::string line;
+      if (!std::getline(std::cin, line)) return std::string();
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      return line;
+    };
+  }
   switch (mode) {
   case 0: {
     options.width = std::stoi(envOr("WIDTH", "1920"));

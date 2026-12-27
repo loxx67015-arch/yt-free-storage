@@ -30,6 +30,11 @@ struct options {
   bool verify;
   // Internal: decode without writing anything (used by the verification pass).
   bool verifyOnly;
+  // Password for the video payload. Empty means no password protection.
+  std::string password;
+  // Called by the decrypter when the video is password protected and
+  // `password` is empty. It should return the password (empty to abort).
+  std::function<std::string()> requestPassword;
 
   // Optional progress reporter, called with a percentage (0 - 100).
   std::function<void(int)> progress;

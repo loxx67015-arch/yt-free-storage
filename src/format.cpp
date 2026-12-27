@@ -66,7 +66,7 @@ unsigned int yt::format::crc32(const unsigned char *data, size_t size,
 }
 
 void yt::format::Header::serialise(unsigned char *out) const {
-  std::memset(out, 0, HEADER_BYTES);
+  std::memset(out, 0, headerBytesFor(version));
   std::memcpy(out, MAGIC, 8);
   out[8] = static_cast<unsigned char>(version);
   out[9] = static_cast<unsigned char>(bitsPerPixel);
@@ -87,6 +87,12 @@ void yt::format::Header::serialise(unsigned char *out) const {
     putU64(out + 128, audioBytes);
     putU64(out + 136, audioCodewords);
   }
+  if (version >= 5) {
+    out[144] = encrypted ? 1 : 0;
+    std::memcpy(out + 148, salt, sizeof(salt));
+    std::memcpy(out + 164, nonce, sizeof(nonce));
+    std::memcpy(out + 176, keyCheck, sizeof(keyCheck));
+  }
 }
 
 bool yt::format::Header::parse(const unsigned char *in, size_t size) {
@@ -98,7 +104,7 @@ bool yt::format::Header::parse(const unsigned char *in, size_t size) {
   if (version < 2 || version > VERSION) {
     return false;
   }
-  if (version >= 3 && size < static_cast<size_t>(HEADER_BYTES)) {
+  if (size < static_cast<size_t>(headerBytesFor(version))) {
     return false;
   }
 
@@ -129,6 +135,19 @@ bool yt::format::Header::parse(const unsigned char *in, size_t size) {
   if (version >= 3) {
     audioBytes = getU64(in + 128);
     audioCodewords = getU64(in + 136);
+  }
+  encrypted = false;
+  std::memset(salt, 0, sizeof(salt));
+  std::memset(nonce, 0, sizeof(nonce));
+  std::memset(keyCheck, 0, sizeof(keyCheck));
+  if (version >= 5) {
+    if (in[144] > 1) {
+      return false;
+    }
+    encrypted = in[144] == 1;
+    std::memcpy(salt, in + 148, sizeof(salt));
+    std::memcpy(nonce, in + 164, sizeof(nonce));
+    std::memcpy(keyCheck, in + 176, sizeof(keyCheck));
   }
   if (audioBytes > dataBytes) {
     return false;
