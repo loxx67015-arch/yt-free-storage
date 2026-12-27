@@ -36,3 +36,8 @@ build/
 build-win/
 third_party/
 .vscode/
+
+# Local sessions and keys
+/cookies.txt
+/gh_key
+/gh_key.pub

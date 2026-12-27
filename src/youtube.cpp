@@ -1,6 +1,10 @@
 #include <yt-storage/youtube.h>
 
+#include <yt-storage/decrypter.h>
+#include <regex>
+#include <sstream>
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +12,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -475,6 +480,85 @@ bool runProcess(const std::string &command, const std::string &logFile,
   return true;
 }
 
+// Runs a command and forwards its combined output in chunks, so a slow
+// console tool can report progress to the caller while it works.
+bool runProcessStreaming(const std::string &command, const std::string &logFile,
+                         DWORD &exitCode,
+                         const std::function<void(const std::string &)> &onChunk) {
+  std::wstring cmd = widen(command);
+  SECURITY_ATTRIBUTES attributes;
+  std::memset(&attributes, 0, sizeof(attributes));
+  attributes.nLength = sizeof(attributes);
+  attributes.bInheritHandle = TRUE;
+
+  HANDLE readPipe = INVALID_HANDLE_VALUE;
+  HANDLE writePipe = INVALID_HANDLE_VALUE;
+  if (!CreatePipe(&readPipe, &writePipe, &attributes, 0)) {
+    return false;
+  }
+  SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+  HANDLE log = logFile.empty() ? INVALID_HANDLE_VALUE : CreateFileW(widen(logFile).c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+  STARTUPINFOW startup;
+  std::memset(&startup, 0, sizeof(startup));
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  startup.wShowWindow = SW_HIDE;
+  startup.hStdOutput = writePipe;
+  startup.hStdError = writePipe;
+  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+  PROCESS_INFORMATION process;
+  std::memset(&process, 0, sizeof(process));
+  const BOOL started =
+      CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
+                     CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+  CloseHandle(writePipe);
+  if (!started) {
+    CloseHandle(readPipe);
+    if (log != INVALID_HANDLE_VALUE) {
+      CloseHandle(log);
+    }
+    return false;
+  }
+
+  std::vector<char> buffer(4096);
+  DWORD read = 0;
+  while (ReadFile(readPipe, buffer.data(), static_cast<DWORD>(buffer.size()),
+                  &read, nullptr) &&
+         read > 0) {
+    if (log != INVALID_HANDLE_VALUE) {
+      std::string text(buffer.data(), read);
+      for (char &c : text) {
+        if (c == '\r') {
+          c = '\n';
+        }
+      }
+      DWORD written = 0;
+      WriteFile(log, text.data(), static_cast<DWORD>(text.size()), &written,
+                nullptr);
+    }
+    if (onChunk) {
+      onChunk(std::string(buffer.data(), read));
+    }
+  }
+
+  WaitForSingleObject(process.hProcess, INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(process.hProcess, &code);
+  exitCode = code;
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  CloseHandle(readPipe);
+  if (log != INVALID_HANDLE_VALUE) {
+    CloseHandle(log);
+  }
+  return true;
+}
+
 std::string tailOf(const std::string &file, size_t lines) {
   std::ifstream in(file);
   if (!in.good()) {
@@ -760,8 +844,112 @@ upload_result upload(const std::string &cookieFile, const std::string &videoPath
 #endif
 }
 
+void restore(const std::string &cookieFile, yt::options &options) {
+#ifdef _WIN32
+  namespace fs = std::filesystem;
+  const auto tool = ytDlpPath();
+  if (tool.empty()) throw std::runtime_error("yt-dlp.exe is required");
+  static const std::regex link(
+      R"(^\s*(?:(?:https?://)?(?:(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|embed/|live/)|youtu\.be/))?([a-zA-Z0-9_-]{11})(?:[?&#]\S*)?\s*$)");
+  std::smatch match;
+  if (!std::regex_match(options.inputFile, match, link))
+    throw std::runtime_error("Expected a YouTube URL or 11-character video ID");
+
+  logger::info("YouTube ID: " + match[1].str() + " | yt-dlp: selecting highest resolution and bitrate");
+  std::string command = quote(tool) +
+      " --ignore-config --no-playlist --no-warnings --socket-timeout 20"
+      // Preserve pixel detail: prefer resolution, then bitrate before codec.
+      " --format-sort-force -S res,vbr,fps,abr"
+      " -g -f \"bv[protocol=https]+ba[protocol=https]/bv[protocol=https]/b[protocol=https]\"";
+  if (!cookieFile.empty() && hasCookies(cookieFile)) {
+    logger::info("YouTube: using local session cookies");
+    command += " --cookies " + quote(cookieFile);
+  }
+  command += " -- https://www.youtube.com/watch?v=" + match[1].str();
+  DWORD code = 1;
+  std::string result;
+  // Signed media URLs should never be written to the download log.
+  if (!runProcessStreaming(command, "", code, [&](const std::string &chunk) {
+        result += chunk;
+      }) || code != 0) {
+    logger::warning("yt-dlp exit code: " + std::to_string(code));
+    if (result.find("Sign in") != std::string::npos)
+      throw std::runtime_error("YouTube requires sign-in. Update cookies.txt.");
+    if (result.find("timed out") != std::string::npos)
+      throw std::runtime_error("YouTube request timed out while selecting streams.");
+    throw std::runtime_error("yt-dlp failed. Check access, cookies and yt-dlp version.");
+  }
+
+  yt::options job = options;
+  job.videoUrl.clear();
+  job.audioUrl.clear();
+  std::istringstream lines(result);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("https://", 0) != 0) continue;
+    if (job.videoUrl.empty()) job.videoUrl = line;
+    else { job.audioUrl = line; break; }
+  }
+  if (job.videoUrl.empty()) throw std::runtime_error("No direct video stream");
+  const std::regex itag(R"([?&/]itag[=/]([0-9]+))");
+  auto formatId = [&](const std::string &url) -> std::string {
+    std::smatch id;
+    return std::regex_search(url, id, itag) ? id[1].str() : "unknown";
+  };
+  logger::info("Selected video format: " + formatId(job.videoUrl) +
+               " | audio: " + (job.audioUrl.empty() ? "embedded" : formatId(job.audioUrl)));
+  if (job.audioUrl.empty()) job.audioUrl = job.videoUrl;
+
+  const fs::path dir = options.outputDir.empty() ? "files" : options.outputDir;
+  fs::create_directories(dir);
+  const auto temp = dir / (".restore-" + std::to_string(GetCurrentProcessId()) +
+                           "-" + std::to_string(GetTickCount64()));
+  if (!fs::create_directory(temp)) throw std::runtime_error("Cannot stage restore");
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+  } cleanup{temp};
+  job.outputDir = temp.string();
+  job.verifyOnly = false;
+  yt::Decrypter decoder;
+  try {
+    decoder.decrypt(job);
+  } catch (...) {
+    // Keep unverified bytes separate from verified files, including on audio
+    // failure. Do not retain temporary WAVs or deliberately cancelled jobs.
+    if (!options.cancelled || !options.cancelled()) {
+      std::error_code ec;
+      for (const auto &entry : fs::directory_iterator(temp, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.find(".audio-tmp.wav") != std::string::npos ||
+            !entry.is_regular_file(ec) || !entry.file_size(ec) || ec) continue;
+        const auto partial = dir / (name + temp.filename().string() + ".partial");
+        if (MoveFileW(entry.path().c_str(), partial.c_str()))
+          logger::warning("Unverified data saved: " + partial.string());
+        else {
+          cleanup.path.clear();
+          logger::warning("Unverified data retained in " + temp.string());
+        }
+      }
+    }
+    throw;
+  }
+  if (options.cancelled && options.cancelled())
+    throw std::runtime_error("Stream cancelled");
+  const auto dest = dir / fs::path(job.outputFile).filename();
+  if (!MoveFileW(fs::path(job.outputFile).c_str(), dest.c_str()))
+    throw std::runtime_error("Cannot save file. Check permissions or existing name.");
+  options.outputFile = dest.string();
+  logger::success("Verified and saved: " + options.outputFile);
+#else
+  throw std::runtime_error("YouTube streaming requires Windows");
+#endif
+}
+
 bool download(const std::string &cookieFile, const std::string &url,
-              const std::string &outFile, std::string &error) {
+              const std::string &outFile, std::string &error,
+              const std::function<void(int percent)> &onProgress) {
 #ifdef _WIN32
   const std::string tool = ytDlpPath();
   if (tool.empty()) {
@@ -774,7 +962,7 @@ bool download(const std::string &cookieFile, const std::string &url,
 
   std::string command = quote(tool) +
                         " --no-update --no-warnings --force-overwrites"
-                        " --no-playlist -f \"bv*+ba/b\""
+                        " --no-playlist --newline -f \"bv*+ba/b\""
                         " --merge-output-format mp4";
   if (!cookieFile.empty() && std::filesystem::exists(cookieFile)) {
     command += " --cookies " + quote(cookieFile);
@@ -787,7 +975,41 @@ bool download(const std::string &cookieFile, const std::string &url,
 
   const std::string log = outFile + ".log";
   DWORD code = 1;
-  if (!runProcess(command, log, code)) {
+  int lastPercent = -1;
+  std::string progressTail;
+  auto onChunk = [&](const std::string &chunk) {
+    if (!onProgress) {
+      return;
+    }
+    progressTail += chunk;
+    if (progressTail.size() > 4096) {
+      progressTail.erase(0, progressTail.size() - 4096);
+    }
+    const size_t marker = progressTail.rfind("[download]");
+    if (marker == std::string::npos) {
+      return;
+    }
+    const size_t percentPos = progressTail.find('%', marker);
+    if (percentPos == std::string::npos || percentPos - marker > 48) {
+      return;
+    }
+    size_t begin = percentPos;
+    while (begin > marker && (std::isdigit(static_cast<unsigned char>(
+                                 progressTail[begin - 1])) ||
+                              progressTail[begin - 1] == '.')) {
+      begin--;
+    }
+    if (begin == percentPos) {
+      return;
+    }
+    const int percent = static_cast<int>(std::strtod(
+        progressTail.substr(begin, percentPos - begin).c_str(), nullptr));
+    if (percent != lastPercent) {
+      lastPercent = percent;
+      onProgress(percent);
+    }
+  };
+  if (!runProcessStreaming(command, log, code, onChunk)) {
     error = "cannot start yt-dlp";
     return false;
   }

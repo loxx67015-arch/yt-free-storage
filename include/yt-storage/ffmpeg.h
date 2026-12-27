@@ -26,6 +26,24 @@ bool extractAudio(const std::string &video, const std::string &wav);
 // True when ffmpeg is present and has a libx264 encoder.
 bool encoderAvailable();
 
+#ifdef _WIN32
+// Sequential grayscale frames from the external FFmpeg decoder.
+class Reader {
+public:
+  Reader() = default;
+  Reader(const Reader &) = delete;
+  Reader &operator=(const Reader &) = delete;
+  ~Reader();
+  bool start(const std::string &url);
+  bool read(std::vector<unsigned char> &pixels, int &width, int &height);
+private:
+  bool exact(void *dst, size_t size);
+  bool line(std::string &text);
+  void *pipe_ = nullptr;
+  void *process_ = nullptr;
+};
+#endif
+
 // Streams raw frames into ffmpeg's standard input.
 class Pipe {
 public:

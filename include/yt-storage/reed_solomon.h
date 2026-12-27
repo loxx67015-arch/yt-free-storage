@@ -25,10 +25,15 @@ public:
   // -1 when the codeword was damaged beyond repair.
   int decode(unsigned char *codeword) const;
 
+  // For a failed monochrome block, use pixel confidence and the binary
+  // representation of the parity checks. Pixels are in codeword bit order.
+  int recoverPixels(unsigned char *word, const unsigned char *pixels,
+                    int used) const;
+
 private:
   int parity_;
   int codewordLength_;
-  std::vector<int> generator_;
+  std::vector<unsigned char> products_;
   // Syndrome pass: syndromeMul_[i * 256 + a] is a * alpha^i in GF(256), so a
   // syndrome evaluation becomes one table lookup and one XOR per symbol.
   std::vector<unsigned char> syndromeMul_;

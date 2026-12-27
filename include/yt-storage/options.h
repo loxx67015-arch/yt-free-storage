@@ -21,6 +21,8 @@ struct options {
   int eccParity;
   // Encoder quality for the video writer (0 - 100).
   int quality;
+  // Smaller all-intra H.264. MOV output uses lossless 1-bit PNG instead.
+  bool compactMp4 = false;
   // Put the tail of the payload into the audio track as well (needs ffmpeg).
   bool useAudio;
   // Decode the produced video again and compare it with the source, so a video
@@ -31,12 +33,16 @@ struct options {
 
   // Optional progress reporter, called with a percentage (0 - 100).
   std::function<void(int)> progress;
+  std::function<bool()> cancelled;
   // Optional directory the decrypter writes the restored file to.
   std::string outputDir;
+  // Direct media URLs resolved by yt-dlp. Keep inputFile for local paths.
+  std::string videoUrl;
+  std::string audioUrl;
 
   options()
-      : width(1920), height(1080), fps(30), eccParity(32), quality(95),
-        useAudio(true), verify(true), verifyOnly(false) {}
+      : width(1920), height(1080), fps(30), eccParity(64), quality(95),
+        useAudio(false), verify(true), verifyOnly(false) {}
 };
 
 } // namespace yt

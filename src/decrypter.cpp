@@ -1,9 +1,10 @@
 #include <yt-storage/decrypter.h>
 
 #include <algorithm>
-#include <atomic>
+#include <array>
+#include <chrono>
+#include <memory>
 #include <cstdint>
-#include <thread>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -36,6 +37,16 @@ class FrameSampler {
 public:
   explicit FrameSampler(cv::VideoCapture &capture) : capture_(capture) {}
 
+#ifdef _WIN32
+  bool connect(const std::string &url) {
+    reader_ = std::make_unique<yt::ffmpeg::Reader>();
+    if (reader_->start(url)) return true;
+    reader_.reset();
+    return false;
+  }
+  void disconnect() { reader_.reset(); }
+#endif
+
   bool begin(int &width, int &height) {
     if (!load()) {
       return false;
@@ -64,9 +75,10 @@ public:
 
   // Eight one-bit pixels make one byte; the common case reads them straight
   // from the flat buffer.
-  bool getByteMono(unsigned char &byte) {
+  bool getByteMono(unsigned char &byte, unsigned char *levels) {
     if (position_ + 8 <= pixelCount_) {
       const unsigned char *p = pixels_ + position_;
+      if (levels) std::memcpy(levels, p, 8);
       position_ += 8;
       consumed_ += 8;
       byte = static_cast<unsigned char>((p[0] >> 7) << 7 | (p[1] >> 7) << 6 |
@@ -82,6 +94,7 @@ public:
           return false;
         }
       }
+      if (levels) levels[i] = pixels_[position_];
       value = static_cast<unsigned char>((value << 1) |
                                          (pixels_[position_++] >> 7));
       ++consumed_;
@@ -108,7 +121,20 @@ public:
   }
 
 private:
+#ifdef _WIN32
+  std::unique_ptr<yt::ffmpeg::Reader> reader_;
+  std::vector<unsigned char> grayBytes_;
+#endif
   bool load() {
+#ifdef _WIN32
+    if (reader_) {
+      if (!reader_->read(grayBytes_, width_, height_)) return false;
+      pixels_ = grayBytes_.data();
+      pixelCount_ = grayBytes_.size();
+      position_ = 0;
+      return true;
+    }
+#endif
     if (!capture_.read(frame_)) {
       return false;
     }
@@ -143,9 +169,9 @@ public:
   BitSource(FrameSampler &sampler, int bitsPerPixel)
       : sampler_(sampler), bitsPerPixel_(bitsPerPixel) {}
 
-  bool getByte(unsigned char &byte) {
+  bool getByte(unsigned char &byte, unsigned char *levels) {
     if (bitsPerPixel_ == 1) {
-      return sampler_.getByteMono(byte);
+      return sampler_.getByteMono(byte, levels);
     }
     byte = 0;
     for (int i = 0; i < 8; i++) {
@@ -317,21 +343,46 @@ yt::Decrypter::~Decrypter() {
 void yt::Decrypter::decrypt(yt::options &options) {
   this->options = options;
 
-  if (!brewtils::os::file::exists(this->options.inputFile)) {
-    fail("Video file " + this->options.inputFile + " does not exist");
+  const bool streaming = !options.videoUrl.empty();
+  auto checkCancelled = [&] {
+    if (options.cancelled && options.cancelled())
+      throw std::runtime_error("Stream cancelled");
+  };
+  checkCancelled();
+  FrameSampler sampler(cap);
+  int width = 0, height = 0;
+  bool ready = false;
+  if (streaming) {
+#ifdef _WIN32
+    logger::info("FFmpeg: opening HTTPS stream, waiting for first frame (network timeout 120 s, reconnect enabled)");
+    ready = sampler.connect(options.videoUrl) && sampler.begin(width, height);
+    if (!ready) sampler.disconnect();
+#endif
+    checkCancelled();
+    if (!ready) {
+      logger::warning("FFmpeg did not deliver a frame. Retrying via OpenCV (120 s timeout)");
+      ready = cap.open(options.videoUrl, cv::CAP_FFMPEG,
+                       {cv::CAP_PROP_OPEN_TIMEOUT_MSEC, 120000,
+                        cv::CAP_PROP_READ_TIMEOUT_MSEC, 120000,
+                        cv::CAP_PROP_N_THREADS, 2}) &&
+              sampler.begin(width, height);
+    }
+    if (!ready) fail("No video frames from FFmpeg or OpenCV. Check network and YouTube access.");
+  } else {
+#ifdef _WIN32
+    const auto ext = std::filesystem::path(options.inputFile).extension().string();
+    if (ext == ".mov" || ext == ".MOV") {
+      ready = sampler.connect(std::filesystem::absolute(options.inputFile).string()) &&
+              sampler.begin(width, height);
+      if (!ready) sampler.disconnect();
+    }
+#endif
+    if (!ready && (!brewtils::os::file::exists(options.inputFile) ||
+        !cap.open(options.inputFile) || !sampler.begin(width, height)))
+      fail("Cannot read video: " + options.inputFile);
   }
-
-  this->cap.open(this->options.inputFile);
-  if (!this->cap.isOpened()) {
-    fail("Could not open " + this->options.inputFile);
-  }
-
-  FrameSampler sampler(this->cap);
-  int width = 0;
-  int height = 0;
-  if (!sampler.begin(width, height)) {
-    fail("Could not read a frame from " + this->options.inputFile);
-  }
+  logger::info("First frame: " + std::to_string(width) + "x" +
+               std::to_string(height) + ". Reading yt-storage header");
 
   // Header: one bit per pixel, always. Version 2 header is 128 bytes; version
   // 3 appends 16 more, read only once the version byte says so.
@@ -365,11 +416,18 @@ void yt::Decrypter::decrypt(yt::options &options) {
 
   yt::format::Header header;
   if (!header.parse(rawHeader, headerBytes)) {
+    if (streaming) {
+      fail("Invalid yt-storage header at " + std::to_string(width) + "x" +
+           std::to_string(height) + ". Possible transcoding damage or legacy format.");
+    }
     restoreLegacy(this->cap, this->options);
     options = this->options;
     return;
   }
 
+  logger::info("Header v" + std::to_string(header.version) +
+               ", blocks: " + std::to_string(header.codewords) +
+               ", bits/pixel: " + std::to_string(header.bitsPerPixel));
   yt::ReedSolomon rs(header.eccParity);
   const int dataPerCodeword = rs.dataLength();
 
@@ -383,7 +441,19 @@ void yt::Decrypter::decrypt(yt::options &options) {
     fail("The header is inconsistent (codeword count)");
   }
 
+  if (streaming && (header.fileName.find_first_of("\\/:*?\"<>|") != std::string::npos ||
+                    header.fileName.find('\0') != std::string::npos ||
+                    header.fileName.back() == '.' || header.fileName.back() == ' ')) {
+    fail("Unsafe file name in stream");
+  }
   const std::string target = targetPath(this->options, header.fileName);
+
+  if (streaming) {
+    const auto destination = std::filesystem::path(options.outputDir).parent_path()
+                             / header.fileName;
+    if (std::filesystem::exists(destination))
+      fail("File already exists: " + destination.string());
+  }
 
   // The verification pass only checks the checksum, it writes nothing.
   const bool writeOutput = !this->options.verifyOnly;
@@ -395,6 +465,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
       std::filesystem::create_directories(directory, error);
     }
 
+    logger::info("Writing: " + target);
     output.open(target, std::ios::binary);
     if (!output.is_open()) {
       fail("Could not create " + target);
@@ -426,17 +497,20 @@ void yt::Decrypter::decrypt(yt::options &options) {
   constexpr size_t kBatchStripes = 32;
   constexpr size_t kLanes = static_cast<size_t>(yt::format::INTERLEAVE);
   constexpr size_t kCodeword = static_cast<size_t>(yt::format::RS_N);
-  const unsigned hardware = std::thread::hardware_concurrency();
-  const size_t workers = std::max<size_t>(
-      1, std::min<size_t>(hardware == 0 ? 4 : hardware, 16));
-
   std::vector<unsigned char> batchBytes(kBatchStripes * kCodeword * kLanes);
   std::vector<unsigned char> batchCodewords(kBatchStripes * kLanes * kCodeword);
   std::vector<int> batchResults(kBatchStripes * kLanes);
+  const bool soft = header.bitsPerPixel == 1 && rs.enabled();
+  std::vector<unsigned char> levels(soft ? batchBytes.size() * 8 : 0);
+  size_t retries = 0;
 
+  using Clock = std::chrono::steady_clock;
+  const auto started = Clock::now();
+  auto lastReport = started;
   const uint64_t stripes = header.codewords / yt::format::INTERLEAVE;
   for (uint64_t firstStripe = 0; firstStripe < stripes;
        firstStripe += kBatchStripes) {
+    checkCancelled();
     const size_t stripeCount = static_cast<size_t>(
         std::min<uint64_t>(kBatchStripes, stripes - firstStripe));
     const size_t codewordCount = stripeCount * kLanes;
@@ -444,8 +518,9 @@ void yt::Decrypter::decrypt(yt::options &options) {
 
     for (size_t k = 0; k < byteCount; k++) {
       unsigned char byte = 0;
-      if (!source.getByte(byte)) {
-        fail("The video ends before the file is complete");
+      if (!source.getByte(byte, soft ? &levels[k * 8] : nullptr)) {
+        fail("Stream ended at " + std::to_string(written) + " of " +
+             std::to_string(videoBytes) + " bytes; incomplete batch discarded");
       }
       batchBytes[k] = byte;
     }
@@ -460,45 +535,43 @@ void yt::Decrypter::decrypt(yt::options &options) {
       }
     }
 
-    if (codewordCount == 1 || workers == 1) {
-      for (size_t c = 0; c < codewordCount; c++) {
-        batchResults[c] = rs.decode(&batchCodewords[c * kCodeword]);
+    // Reuse OpenCV workers across batches and assign contiguous codewords.
+    cv::parallel_for_(cv::Range(0, static_cast<int>(codewordCount)),
+                      [&](const cv::Range &range) {
+      for (int c = range.start; c < range.end; ++c) {
+        auto *word = &batchCodewords[c * kCodeword];
+        const uint64_t offset = written + static_cast<uint64_t>(c) * dataPerCodeword;
+        if (offset >= videoBytes) continue; // Entire lane is padding.
+        // The encoder zero-fills the final partial data word before adding ECC.
+        const auto remaining = videoBytes - offset;
+        if (remaining < static_cast<uint64_t>(dataPerCodeword))
+          std::fill(word + remaining, word + dataPerCodeword, 0);
+        batchResults[c] = rs.decode(word);
       }
-    } else {
-      std::atomic<size_t> next{0};
-      const size_t threadCount = std::min(workers, codewordCount);
-      std::vector<std::thread> pool;
-      pool.reserve(threadCount);
-      for (size_t t = 0; t < threadCount; t++) {
-        pool.emplace_back([&]() {
-          for (;;) {
-            const size_t c = next.fetch_add(1, std::memory_order_relaxed);
-            if (c >= codewordCount) {
-              return;
-            }
-            batchResults[c] = rs.decode(&batchCodewords[c * kCodeword]);
-          }
-        });
-      }
-      for (std::thread &thread : pool) {
-        thread.join();
-      }
-    }
+    });
     for (size_t c = 0; c < codewordCount; c++) {
-      const int repaired = batchResults[c];
+      if (written >= videoBytes) break;
+      const size_t count = static_cast<size_t>(
+          std::min<uint64_t>(dataPerCodeword, videoBytes - written));
+      auto *data = &batchCodewords[c * kCodeword];
+      int repaired = batchResults[c];
+      // Bound the extra work on badly scaled or completely unreadable videos.
+      if (repaired < 0 && soft && retries < 128) {
+        ++retries;
+        const size_t lane = (c / kLanes) * kLanes * kCodeword + c % kLanes;
+        std::array<unsigned char, kCodeword * 8> pixels;
+        for (size_t i = 0; i < kCodeword; ++i)
+          std::memcpy(&pixels[i * 8], &levels[(lane + i * kLanes) * 8], 8);
+        repaired = rs.recoverPixels(data, pixels.data(), static_cast<int>(count));
+        logger::info("Pixel retry at byte " + std::to_string(written) +
+                     (repaired < 0 ? ": unresolved" : ": recovered"));
+      }
       if (repaired < 0) {
-        ++brokenCodewords;
+        if (++brokenCodewords <= 32)
+          logger::warning("Uncorrected video block at byte " + std::to_string(written));
       } else {
         repairedSymbols += static_cast<uint64_t>(repaired);
       }
-
-      if (written >= videoBytes) {
-        continue;
-      }
-      const uint64_t remaining = videoBytes - written;
-      const size_t count = static_cast<size_t>(
-          std::min<uint64_t>(dataPerCodeword, remaining));
-      const unsigned char *data = &batchCodewords[c * kCodeword];
       if (writeOutput) {
         output.write(reinterpret_cast<const char *>(data),
                      static_cast<std::streamsize>(count));
@@ -507,8 +580,20 @@ void yt::Decrypter::decrypt(yt::options &options) {
       written += count;
     }
 
+    const auto now = Clock::now();
+    if (firstStripe == 0 || now - lastReport >= std::chrono::seconds(3) ||
+        firstStripe + stripeCount == stripes) {
+      const auto ms = std::max<int64_t>(1, std::chrono::duration_cast<
+          std::chrono::milliseconds>(now - started).count());
+      logger::info("Decoded " + std::to_string(written) + "/" +
+                   std::to_string(videoBytes) + " bytes | " +
+                   std::to_string(written * 1000 / ms / 1024) +
+                   " KiB/s | corrected symbols: " + std::to_string(repairedSymbols) +
+                   " | lost blocks: " + std::to_string(brokenCodewords));
+      lastReport = now;
+    }
     if (this->options.progress != nullptr && videoBytes > 0) {
-      const int percent = static_cast<int>((written * 100) / videoBytes);
+      const int percent = std::min(99, static_cast<int>((written * 100) / header.dataBytes));
       if (percent != lastPercent) {
         lastPercent = percent;
         this->options.progress(percent);
@@ -516,14 +601,23 @@ void yt::Decrypter::decrypt(yt::options &options) {
     }
   }
 
+#ifdef _WIN32
+  sampler.disconnect();
+#endif
+  cap.release();
+  checkCancelled();
   // The tail of the file travels in the audio track.
   if (header.audioBytes > 0) {
-    const std::string wav = this->options.inputFile + ".audio-tmp.wav";
+    logger::info("FFmpeg: extracting audio to temporary 48 kHz mono WAV");
+    const std::string wav = (streaming ? target : options.inputFile) + ".audio-tmp.wav";
+    const auto &audio = streaming ? options.audioUrl : options.inputFile;
     std::error_code ignore;
-    if (!yt::ffmpeg::extractAudio(this->options.inputFile, wav)) {
+    if (audio.empty() || !yt::ffmpeg::extractAudio(audio, wav)) {
+      std::filesystem::remove(wav, ignore);
       fail("The file tail is stored in the audio track, but it could not be "
            "extracted (ffmpeg is required to decode this video)");
     }
+    checkCancelled();
     std::vector<int16_t> pcm;
     const bool read = yt::audio::readWav(wav, pcm);
     std::filesystem::remove(wav, ignore);
@@ -533,6 +627,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
 
     std::vector<unsigned char> audioCodewordBytes(
         static_cast<size_t>(header.audioCodewords) * yt::format::RS_N);
+    logger::info("Audio: decoding " + std::to_string(pcm.size()) + " PCM samples");
     if (!yt::audio::demodulate(pcm, audioCodewordBytes.size(),
                                audioCodewordBytes)) {
       fail("The audio data track could not be demodulated");
@@ -588,10 +683,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
   if (writeOutput) {
     output.flush();
     output.close();
-  }
-
-  if (this->options.progress) {
-    this->options.progress(100);
+    if (!output) fail("Failed to write restored file");
   }
 
   if (writeOutput) {
@@ -604,16 +696,16 @@ void yt::Decrypter::decrypt(yt::options &options) {
          std::to_string(videoBytes) + " video bytes were recovered");
   }
 
-  if (brokenCodewords > 0) {
-    fail(std::to_string(brokenCodewords) +
-         " Reed-Solomon block(s) were damaged beyond repair; the recovered "
-         "file is incomplete");
-  }
-
+  logger::info("CRC32 expected " + std::to_string(header.checksum) +
+               ", computed " + std::to_string(checksum));
   if (checksum != header.checksum) {
-    fail("Checksum mismatch: the recovered file differs from the original");
+    fail("CRC32 mismatch. Uncorrected blocks: " + std::to_string(brokenCodewords));
   }
+  if (brokenCodewords)
+    logger::warning("Uncorrected blocks: " + std::to_string(brokenCodewords) +
+                    ". Payload CRC32 matches despite parity errors.");
 
+  if (options.progress) options.progress(100);
   if (repairedSymbols > 0) {
     logger::warning("Repaired " + std::to_string(repairedSymbols) +
                     " damaged symbol(s) while reading");

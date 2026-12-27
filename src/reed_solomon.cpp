@@ -2,6 +2,11 @@
 
 #include <yt-storage/format.h>
 
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cstdlib>
+
 namespace {
 
 struct GfTables {
@@ -171,7 +176,13 @@ yt::ReedSolomon::ReedSolomon(int parity)
     parity_++;
   }
   if (parity_ > 0) {
-    generator_ = generatorPoly(parity_);
+    // Each coefficient selects a contiguous row for the division step.
+    const auto generator = generatorPoly(parity_);
+    products_.resize(256 * parity_);
+    for (int c = 0; c < 256; ++c)
+      for (int j = 0; j < parity_; ++j)
+        products_[c * parity_ + j] = static_cast<unsigned char>(
+            gfMul(generator[j + 1], c));
 
     // Precompute multiplication by alpha^i for the syndrome pass.
     syndromeMul_.assign(static_cast<size_t>(parity_) * 256, 0);
@@ -195,29 +206,15 @@ void yt::ReedSolomon::encode(const unsigned char *data,
     return;
   }
 
-  std::vector<int> message(static_cast<size_t>(codewordLength_), 0);
-  for (int i = 0; i < dataLength; i++) {
-    message[i] = data[i];
+  std::array<unsigned char, format::RS_N> message{};
+  std::copy_n(data, dataLength, message.begin());
+  for (int i = 0; i < dataLength; ++i) {
+    const auto *row = &products_[message[i] * parity_];
+    auto *dst = message.data() + i + 1;
+    for (int j = 0; j < parity_; ++j) dst[j] ^= row[j];
   }
-
-  // Systematic encoding: long division by the generator polynomial.
-  for (int i = 0; i < dataLength; i++) {
-    const int coefficient = message[i];
-    if (coefficient == 0) {
-      continue;
-    }
-    for (int j = 1; j <= parity_; j++) {
-      message[i + j] ^= gfMul(generator_[j], coefficient);
-    }
-  }
-
-  for (int i = 0; i < dataLength; i++) {
-    codeword[i] = static_cast<unsigned char>(data[i]);
-  }
-  for (int i = 0; i < parity_; i++) {
-    codeword[dataLength + i] =
-        static_cast<unsigned char>(message[dataLength + i]);
-  }
+  std::copy_n(data, dataLength, codeword);
+  std::copy_n(message.data() + dataLength, parity_, codeword + dataLength);
 }
 
 int yt::ReedSolomon::decode(unsigned char *codeword) const {
@@ -385,4 +382,98 @@ int yt::ReedSolomon::decode(unsigned char *codeword) const {
   }
 
   return expectedErrors;
+}
+
+// A flipped pixel contributes a known binary vector to the RS syndromes.
+// Pick independent, unreliable pixels as unknowns. Gaussian elimination
+// then identifies the required flips, including up to two additional
+// errors outside that basis. This path runs only after normal ECC fails.
+int yt::ReedSolomon::recoverPixels(unsigned char *word,
+                                   const unsigned char *pixels, int used) const {
+  if (parity_ < 16 || used < 1 || used > dataLength()) return -1;
+  using Mask = std::bitset<8 * format::MAX_ECC_PARITY>;
+  constexpr int bits = 8 * format::RS_N;
+  const int checks = 8 * parity_;
+  std::vector<Mask> columns(bits);
+  Mask syndrome;
+  for (int bit = 0; bit < bits; ++bit) {
+    const int power = codewordLength_ - 1 - bit / 8;
+    for (int i = 0; i < parity_; ++i) {
+      const int value = gfPow(2, power * i + 7 - bit % 8);
+      for (int j = 0; j < 8; ++j)
+        if (value & (1 << j)) columns[bit].set(i * 8 + j);
+    }
+    if (word[bit / 8] & (128 >> (bit % 8))) syndrome ^= columns[bit];
+  }
+
+  // In addition to mid-gray pixels, try flattened dark 4-pixel runs:
+  // codecs sometimes suppress isolated bright pixels next to padding.
+  for (int dark : {0, 80, 40}) {
+    std::vector<std::pair<int, int>> order;
+    for (int bit = 0; bit < bits; ++bit) {
+      if (bit / 8 >= used && bit / 8 < dataLength()) continue;
+      const auto *tile = pixels + (bit / 4) * 4;
+      int score = std::abs(2 * pixels[bit] - 255);
+      if (dark && *std::max_element(tile, tile + 4) < dark) score = 0;
+      order.emplace_back(score, bit);
+    }
+    std::sort(order.begin(), order.end());
+    std::vector<Mask> rows(checks), combinations(checks);
+    std::vector<int> basis, outside;
+    std::vector<Mask> residual;
+    for (const auto &entry : order) {
+      const int bit = entry.second;
+      Mask col = columns[bit], combination;
+      for (int i = checks - 1; i >= 0; --i) {
+        if (!col[i]) continue;
+        if (!rows[i][i]) {
+          combination.set(basis.size());
+          basis.push_back(bit);
+          rows[i] = col;
+          combinations[i] = combination;
+          break;
+        }
+        col ^= rows[i];
+        combination ^= combinations[i];
+      }
+      if (col.none()) {
+        outside.push_back(bit);
+        residual.push_back(combination);
+      }
+    }
+    if (static_cast<int>(basis.size()) != checks) continue;
+    Mask solution, target = syndrome;
+    for (int i = checks - 1; i >= 0; --i) {
+      if (!target[i]) continue;
+      target ^= rows[i];
+      solution ^= combinations[i];
+    }
+    // A random solution changes about half the basis. Require a sparse
+    // correction and independently check all RS syndromes and the file CRC.
+    const size_t limit = static_cast<size_t>(checks / 6);
+    auto accept = [&](const Mask &flips, int extra1, int extra2) {
+      std::array<unsigned char, format::RS_N> trial;
+      std::copy_n(word, trial.size(), trial.begin());
+      auto flip = [&](int bit) { trial[bit / 8] ^= 128 >> (bit % 8); };
+      for (int i = 0; i < checks; ++i)
+        if (flips[i]) flip(basis[i]);
+      if (extra1 >= 0) flip(extra1);
+      if (extra2 >= 0) flip(extra2);
+      if (decode(trial.data()) != 0) return -1;
+      int changed = 0;
+      for (int i = 0; i < codewordLength_; ++i) changed += word[i] != trial[i];
+      std::copy(trial.begin(), trial.end(), word);
+      return changed;
+    };
+    if (solution.count() <= limit) return accept(solution, -1, -1);
+    for (size_t i = 0; i < outside.size(); ++i) {
+      const Mask one = solution ^ residual[i];
+      if (one.count() + 1 <= limit) return accept(one, outside[i], -1);
+      for (size_t j = 0; j < i; ++j) {
+        const Mask two = one ^ residual[j];
+        if (two.count() + 2 <= limit) return accept(two, outside[i], outside[j]);
+      }
+    }
+  }
+  return -1;
 }

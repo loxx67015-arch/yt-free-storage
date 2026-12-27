@@ -1,9 +1,14 @@
 #pragma once
 
+#include <functional>
 #include <string>
 
 namespace yt {
+struct options;
 namespace youtube {
+
+// Restore from a YouTube URL or ID, publishing only verified output.
+void restore(const std::string &cookieFile, yt::options &options);
 
 struct upload_result {
   bool ok = false;
@@ -27,9 +32,11 @@ bool exportCookiesFromChrome(const std::string &file, std::string &error);
 upload_result upload(const std::string &cookieFile, const std::string &videoPath,
                      const std::string &title, const std::string &privacy);
 
-// Downloads a video back to `outFile` using yt-dlp + ffmpeg.
+// Downloads a video back to `outFile` using yt-dlp + ffmpeg. `onProgress`
+// receives the yt-dlp download percentage while the file is transferred.
 bool download(const std::string &cookieFile, const std::string &url,
-              const std::string &outFile, std::string &error);
+              const std::string &outFile, std::string &error,
+              const std::function<void(int percent)> &onProgress = {});
 
 } // namespace youtube
 } // namespace yt

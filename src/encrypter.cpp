@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -37,9 +36,9 @@ namespace {
 class FramePipeline {
 public:
   FramePipeline(const std::string &path, int fourcc, int fps, int width,
-                int height, int quality)
+                int height, int quality, bool packed, bool compact)
       : path_(path), fourcc_(fourcc), fps_(fps), width_(width), height_(height),
-        quality_(quality) {
+        quality_(quality), packed_(packed), compact_(compact) {
     thread_ = std::thread(&FramePipeline::run, this);
     std::unique_lock<std::mutex> lock(mutex_);
     ready_.wait(lock, [this] { return opened_ || openFailed_; });
@@ -98,20 +97,26 @@ private:
     cv::VideoWriter writer;
     yt::ffmpeg::Pipe pipe;
     bool usePipe = false;
-    if (yt::ffmpeg::encoderAvailable()) {
+    if (packed_) {
+      usePipe = pipe.start({"-y", "-loglevel", "error", "-f", "rawvideo",
+          "-pix_fmt", "monob", "-s", std::to_string(width_) + "x" + std::to_string(height_),
+          "-r", std::to_string(fps_), "-i", "-", "-an", "-c:v", "png",
+          "-pix_fmt", "monob", "-compression_level", "0", "-f", "mov", path_});
+    } else if (yt::ffmpeg::encoderAvailable()) {
       usePipe = pipe.start(
           {"-y",        "-loglevel", "error",    "-f",    "rawvideo",
            "-pix_fmt",  "gray",     "-s",       std::to_string(width_) + "x" +
                                                          std::to_string(height_),
            "-r",        std::to_string(fps_),       "-i",    "-",
            "-an",       "-c:v",     "libx264",  "-preset", "ultrafast",
-           "-crf",      "20",       "-pix_fmt", "yuv420p", path_});
+           compact_ ? "-qp" : "-crf", compact_ ? "42" : "20",
+           "-g", compact_ ? "1" : "250", "-pix_fmt", "yuv420p", path_});
     }
 
     bool opened = false;
     if (usePipe) {
       opened = true;
-    } else {
+    } else if (!packed_) {
       opened = writer.open(path_, fourcc_, fps_,
                            cv::Size(width_, height_), false);
       if (opened && quality_ > 0) {
@@ -176,6 +181,8 @@ private:
   int width_;
   int height_;
   int quality_;
+  bool packed_;
+  bool compact_;
 
   std::thread thread_;
   std::mutex mutex_;
@@ -192,14 +199,18 @@ private:
 // Turns bytes into grey pixels and hands complete frames to the pipeline.
 class FramePacker {
 public:
-  FramePacker(FramePipeline &pipeline, int width, int height, int bitsPerPixel)
+  FramePacker(FramePipeline &pipeline, int width, int height, int bitsPerPixel, bool packed)
       : pipeline_(pipeline), width_(width), height_(height),
         bitsPerPixel_(bitsPerPixel), levels_(1 << bitsPerPixel),
-        frame_(height, width, CV_8UC1), row_(frame_.ptr<uchar>(0)) {}
+        packed_(packed), frame_(height, packed ? width / 8 : width, CV_8UC1), row_(frame_.ptr<uchar>(0)) {}
 
   // The header is always one bit per pixel.
   void putHeaderBits(const unsigned char *data, size_t size) {
     for (size_t i = 0; i < size; i++) {
+      if (packed_) {
+        putByte(data[i]);
+        continue;
+      }
       for (int bit = 7; bit >= 0; bit--) {
         putPixel(((data[i] >> bit) & 1) ? 255 : 0);
       }
@@ -207,6 +218,16 @@ public:
   }
 
   void putByte(unsigned char byte) {
+    if (packed_) {
+      // monob is already MSB-first, exactly like the file format.
+      frame_.data[x_++] = byte;
+      if (static_cast<size_t>(x_) == frame_.total()) {
+        pipeline_.push(frame_);
+        frame_ = cv::Mat(height_, width_ / 8, CV_8UC1);
+        x_ = 0;
+      }
+      return;
+    }
     // Fast path for one bit per pixel: eight pixels are eight bytes, widened
     // with a table and stored at once.
     if (bitsPerPixel_ == 1 && x_ + 8 <= width_) {
@@ -265,7 +286,8 @@ public:
       noise ^= noise << 13;
       noise ^= noise >> 17;
       noise ^= noise << 5;
-      putPixel(static_cast<unsigned char>(noise & 0xFF));
+      if (packed_) putByte(static_cast<unsigned char>(noise));
+      else putPixel(static_cast<unsigned char>(noise));
     }
   }
 
@@ -291,6 +313,7 @@ private:
   int height_;
   int bitsPerPixel_;
   int levels_;
+  bool packed_;
   cv::Mat frame_;
   uchar *row_;
   int x_ = 0;
@@ -321,6 +344,15 @@ void yt::Encrypter::encode(yt::options options) {
   if (this->options.fps < 1) {
     fail("FPS must be positive");
   }
+
+  const auto extension = std::filesystem::path(options.outputFile).extension().string();
+  const bool packed = extension == ".mov" || extension == ".MOV";
+  if (packed && (width % 8 != 0 || options.useAudio))
+    fail("Compact MOV requires width divisible by 8 and audio data disabled");
+  if (packed && !yt::ffmpeg::available())
+    fail("Compact MOV requires FFmpeg");
+  logger::info(packed ? "Compact MOV / 1-bit PNG" :
+               options.compactMp4 ? "Compact MP4 / QP 42" : "Standard MP4 / CRF 20");
 
   yt::format::Header header;
   // One bit per pixel: black and white survive any codec, re-encode and
@@ -448,9 +480,9 @@ void yt::Encrypter::encode(yt::options options) {
   FramePipeline pipeline(this->options.outputFile,
                          cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
                          this->options.fps, width, height,
-                         this->options.quality);
+                         this->options.quality, packed, options.compactMp4);
 
-  FramePacker packer(pipeline, width, height, header.bitsPerPixel);
+  FramePacker packer(pipeline, width, height, header.bitsPerPixel, packed);
 
   unsigned char rawHeader[yt::format::HEADER_BYTES];
   header.serialise(rawHeader);
@@ -480,10 +512,6 @@ void yt::Encrypter::encode(yt::options options) {
   constexpr size_t kBatchStripes = 32;
   constexpr size_t kLanes = static_cast<size_t>(yt::format::INTERLEAVE);
   constexpr size_t kCodeword = static_cast<size_t>(yt::format::RS_N);
-  const unsigned hardware = std::thread::hardware_concurrency();
-  const size_t workers = std::max<size_t>(
-      1, std::min<size_t>(hardware == 0 ? 4 : hardware, 16));
-
   std::vector<unsigned char> batchData(kBatchStripes * stripeDataBytes, 0);
   std::vector<unsigned char> batchCodewords(kBatchStripes * kLanes * kCodeword);
 
@@ -505,6 +533,16 @@ void yt::Encrypter::encode(yt::options options) {
         }
         processed += toRead;
       }
+      // Keep zero padding inside a partial codeword for recovery, but avoid
+      // solid black columns from wholly unused lanes in the last stripe.
+      const size_t used = (toRead + dataPerCodeword - 1) / dataPerCodeword;
+      uint32_t noise = 0x9E3779B9u;
+      for (size_t i = used * dataPerCodeword; i < stripeDataBytes; ++i) {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        stripeData[i] = static_cast<unsigned char>(noise);
+      }
       std::memcpy(&batchData[s * stripeDataBytes], stripeData.data(),
                   stripeDataBytes);
     }
@@ -516,30 +554,10 @@ void yt::Encrypter::encode(yt::options options) {
                      (c % kLanes) * static_cast<size_t>(dataPerCodeword)],
           &batchCodewords[c * kCodeword]);
     };
-    if (codewordCount == 1 || workers == 1) {
-      for (size_t c = 0; c < codewordCount; c++) {
-        encodeOne(c);
-      }
-    } else {
-      std::atomic<size_t> next{0};
-      const size_t threadCount = std::min(workers, codewordCount);
-      std::vector<std::thread> pool;
-      pool.reserve(threadCount);
-      for (size_t t = 0; t < threadCount; t++) {
-        pool.emplace_back([&]() {
-          for (;;) {
-            const size_t c = next.fetch_add(1, std::memory_order_relaxed);
-            if (c >= codewordCount) {
-              return;
-            }
-            encodeOne(c);
-          }
-        });
-      }
-      for (std::thread &thread : pool) {
-        thread.join();
-      }
-    }
+    cv::parallel_for_(cv::Range(0, static_cast<int>(codewordCount)),
+                      [&](const cv::Range &range) {
+      for (int c = range.start; c < range.end; ++c) encodeOne(c);
+    });
 
     // Interleave: neighbouring bytes come from different codewords, so a
     // localised corruption is spread over all of them.

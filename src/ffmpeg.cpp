@@ -182,6 +182,80 @@ bool yt::ffmpeg::Pipe::isOpen() const {
 
 #ifdef _WIN32
 
+yt::ffmpeg::Reader::~Reader() {
+  if (pipe_) CloseHandle(pipe_);
+  if (process_) {
+    if (WaitForSingleObject(process_, 1500) == WAIT_TIMEOUT)
+      TerminateProcess(process_, 1);
+    CloseHandle(process_);
+  }
+}
+
+bool yt::ffmpeg::Reader::start(const std::string &url) {
+  if (url.find_first_of("\"\r\n") != std::string::npos) return false;
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  HANDLE writer = nullptr;
+  if (!CreatePipe(&pipe_, &writer, &sa, 1 << 20)) return false;
+  SetHandleInformation(pipe_, HANDLE_FLAG_INHERIT, 0);
+  HANDLE silent = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = si.hStdError = silent;
+  si.hStdOutput = writer;
+  PROCESS_INFORMATION pi{};
+  // Minimize startup buffering. Never synthesize frames or drop duplicates.
+  auto cmd = L"\"" + toWide(executable()) + L"\" -nostdin -loglevel error";
+  if (url.rfind("https://", 0) == 0)
+    cmd += L" -rw_timeout 120000000 -reconnect 1"
+      L" -reconnect_on_network_error 1 -reconnect_on_http_error 429,5xx"
+      L" -reconnect_delay_max 15 -probesize 65536 -analyzeduration 100000";
+  cmd += L" -threads 2 -i \"" + toWide(url) +
+      L"\" -map 0:v:0 -an -fps_mode passthrough -pix_fmt gray -c:v pgm -f image2pipe pipe:1";
+  BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  CloseHandle(writer);
+  if (silent != INVALID_HANDLE_VALUE) CloseHandle(silent);
+  if (!started) return false;
+  CloseHandle(pi.hThread);
+  process_ = pi.hProcess;
+  return true;
+}
+
+bool yt::ffmpeg::Reader::exact(void *dst, size_t size) {
+  auto *out = static_cast<unsigned char *>(dst);
+  while (size) {
+    DWORD got = 0;
+    if (!ReadFile(pipe_, out, static_cast<DWORD>(size), &got, nullptr) || !got)
+      return false;
+    out += got;
+    size -= got;
+  }
+  return true;
+}
+
+bool yt::ffmpeg::Reader::line(std::string &text) {
+  text.clear();
+  char c;
+  while (text.size() < 64 && exact(&c, 1)) {
+    if (c == '\n') return true;
+    text += c;
+  }
+  return false;
+}
+
+bool yt::ffmpeg::Reader::read(std::vector<unsigned char> &pixels,
+                              int &width, int &height) {
+  std::string field;
+  if (!line(field) || field != "P5" || !line(field) ||
+      std::sscanf(field.c_str(), "%d %d", &width, &height) != 2 ||
+      width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+      !line(field) || field != "255") return false;
+  pixels.resize(static_cast<size_t>(width) * height);
+  return exact(pixels.data(), pixels.size());
+}
+
 bool yt::ffmpeg::Pipe::start(const std::vector<std::string> &arguments) {
   close();
 

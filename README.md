@@ -1,5 +1,32 @@
 # YouTube Storage
 
+## Выбор видеоформата
+
+По умолчанию программа создаёт MP4 с H.264. Для меньшего MP4 выберите **MP4 • компактный** (`COMPACT_MP4=1` в CLI). Этот профиль использует QP 42 и независимые кадры. Перед массовой загрузкой проверяйте восстановление после перекодирования. Для минимального объёма выберите **MOV • без потерь** в конвертере перед выбором файла или добавлением в библиотеку. В CLI укажите имя с расширением `.mov` в `OUTPUT_FILE`. Режим требует FFmpeg с кодеком PNG, ширины кадра, кратной 8, и отключённого хранения данных в звуке (`AUDIO=0`).
+
+MOV хранит 8 пикселей в одном байте без потерь. При ECC 64 большой файл займёт примерно в 1,35 раза больше исходного размера. У маленьких файлов заметна стоимость заполнения последнего кадра. В тесте YouTube принял MOV размером 21,67 МиБ. Из потока H.264 1080p (54,86 МиБ) восстановились все 16 МиБ исходных данных с совпадением SHA-256. В AV1 1080p (18,67 МиБ) повредился заголовок. Результат зависит от перекодирования конкретного ролика. Сначала проверьте короткую запись после загрузки и обработки на YouTube. Сохраните оригинал.
+
+## Потоковое восстановление в Windows
+
+В библиотеке нажмите **Файл из YouTube** и укажите ссылку или ID. Если у выбранной записи есть ID, программа подставит его сама. Результат появится в папке `files` рядом с GUI после проверки CRC32. Если файл с таким именем уже есть, переместите его перед повторной попыткой.
+
+Нужны актуальный `yt-dlp.exe` рядом с программой или в PATH и OpenCV с FFmpeg. Для данных в звуке нужен также `ffmpeg.exe`. GUI использует `cookies.txt` рядом с программой, если он есть. Храните его в секрете.
+
+Пример для PowerShell из корня проекта
+
+```powershell
+$env:MODE = "2"
+$env:INPUT_FILE = Read-Host "Ссылка YouTube или ID"
+$env:OUTPUT_DIR = "$PWD\files"
+.\build-win\Release\yt-storage.exe
+```
+
+В CLI переменная `COOKIES` задаёт необязательный путь к файлу cookies. Режим 2 получает прямые HTTPS-ссылки и читает кадры по мере поступления. Трафик для всех нужных кадров всё равно потребуется. Если часть файла хранится в звуке, FFmpeg отдельно извлекает временный WAV после чтения кадров. В новых записях данные в звуке по умолчанию отключены. Для включения отметьте «Данные в звуке» или задайте `AUDIO=1`.
+
+По умолчанию на 191 байт данных приходится 64 байта коррекции. Это позволяет исправить до 32 повреждённых байтов в каждом блоке. При ошибке потокового восстановления ищите файл `.partial` в папке результата. Он не прошёл проверку или записан не полностью. При отмене временные данные удаляются.
+
+Для старого формата 0.1 используйте **Скачать видео** и локальное восстановление. Перекодирование на YouTube может необратимо повредить данные. Сохраняйте резервную копию и проверяйте восстановление после загрузки.
+
 ## Description
 
 I read somewhere that if you upload a video to YouTube, it doesn't take up any space on your Google Drive. So, theoretically, you could zip up all the files you want to store on Google Drive, convert it into a video and upload it to YouTube, right?
@@ -47,8 +74,8 @@ Needless to say, change the paths and versions to match your system.
 Clone the project and navigate to the root directory:
 
 ```bash
-git clone git@github.com:coding-cpp/yt-storage
-cd yt-storage
+git clone https://github.com/loxx67015-arch/yt-free-storage.git
+cd yt-free-storage
 ```
 
 Clone the submodules:
@@ -86,8 +113,8 @@ Execute the program:
 > - `WIDTH`: The width of the output video (defaults to `1920`)
 > - `HEIGHT`: The height of the output video (defaults to `1080`)
 > - `FPS`: The frames per second of the output video (defaults to `30`)
-> - `ECC`: Reed-Solomon parity bytes per 255-symbol block: `0`, `16`, `32` (default) or `64`
-> - `AUDIO`: Set to `0` to keep the whole payload in the picture and leave the audio track empty
+> - `ECC`: Reed-Solomon parity bytes per 255-symbol block: `0`, `16`, `32` or `64` (default)
+> - `AUDIO`: Set to `1` to store the file tail in audio (default `0`)
 > - `VERIFY`: Set to `0` to skip decoding the produced video again (faster, no safety net)
 > - `YT_FFMPEG`: Path to the ffmpeg executable used to mux and extract the audio track
 
@@ -143,13 +170,13 @@ For testing purposes, I've provided a sample file that you can decrypt post down
 
 The video is a bit stream at one bit per pixel: every bit is a black or white pixel, so a frame of the chosen size carries `width * height` bits.
 
-The first 128 bytes of the first frame are a header, written one bit per pixel. It holds a magic marker, the format version, the bits per pixel, the parity size, the length of the original file, the number of Reed-Solomon codewords, a CRC32 of the original file and its name.
+The first 144 bytes of a version 4 video are a header, written one bit per pixel. It holds a magic marker, the format version, the bits per pixel, the parity size, the length of the original file, the number of Reed-Solomon codewords, a CRC32 of the original file and its name.
 
-The payload follows the header: the file is split into 223-byte blocks, each block gets 32 parity bytes, and groups of 32 codewords are interleaved so neighbouring pixels belong to different codewords. A localised defect (a compression artefact, a damaged block, a re-encode) is therefore spread over the group instead of destroying one block.
+The payload follows the header: the file is split into 191-byte blocks by default, each block gets 64 parity bytes, and groups of 32 codewords are interleaved so neighbouring pixels belong to different codewords. A localised defect (a compression artefact, a damaged block, a re-encode) is therefore spread over the group instead of destroying one block.
 
 ### The audio data track
 
-The tail of the file travels in the audio track as well. OpenCV cannot write audio, so the encoder shells out to `ffmpeg` (looked up through `YT_FFMPEG`, next to the executable, then `PATH`) to mux the picture with an AAC track.
+When enabled, the tail of the file travels in the audio track. OpenCV cannot write audio, so the encoder shells out to `ffmpeg` (looked up through `YT_FFMPEG`, next to the executable, then `PATH`) to mux the picture with an AAC track.
 
 The audio channel is designed for a lossy codec: 32 sine carriers, 100 Hz apart, each simply switched on or off for 10 ms. Every carrier completes a whole number of cycles per symbol, so the waveform is zero on each symbol boundary and the symbols need no fade, which in turn keeps the 100 Hz grid exactly orthogonal. One symbol carries 32 bits, i.e. 400 bytes per second, and a carrier is detected by its energy, so the channel does not care about the phase, the exact waveform or the encoder's delay. The bits are whitened with a known mask, so about half of the carriers are active and the decoder derives its threshold from the loudest carrier of each symbol. A six-symbol preamble with a known on/off pattern gives the decoder the frame start with sample accuracy.
 
@@ -177,7 +204,7 @@ MPEG-4 part 2 through OpenCV, 1920x1080, 30 fps:
 | video size for 10 MB | ~77 MB (computed from the layout) | 42.6 MB |
 | encode + verify | — | 3.3 s |
 
-With the audio track enabled (the default) the same 10 MB file comes out as 47 frames and 44.4 MB: the 446 bytes carried by the audio channel cost about 30 KB, or 0.07% of the file. With `AUDIO=0` the video is 44.39 MB, so the audio channel is effectively free.
+With the optional audio track enabled the same 10 MB file comes out as 47 frames and 44.4 MB: the 446 bytes carried by the audio channel cost about 30 KB, or 0.07% of the file. With `AUDIO=0` the video is 44.39 MB, so the audio channel is effectively free.
 
 ### Ideas that were tested and dropped
 

@@ -12,6 +12,10 @@
 #include <shlobj.h>
 
 #include <atomic>
+#include <algorithm>
+#include <regex>
+#include <logger/log.h>
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -35,6 +39,7 @@
 #define WM_APP_DONE (WM_APP + 2)
 #define WM_APP_LOG (WM_APP + 3)
 #define WM_APP_LIB_DONE (WM_APP + 4)
+#define WM_APP_LIB_PROGRESS (WM_APP + 5)
 
 enum {
   IDC_MODE_ENC = 1000,
@@ -54,7 +59,7 @@ enum {
   IDC_PROGRESS,
   IDC_LOG,
   IDC_STATUS,
-  IDC_LIBRARY_BUTTON
+  IDC_CLEAR_LOG, IDC_COPY_LOG, IDC_CANCEL, IDC_COMPACT
 };
 
 enum {
@@ -62,6 +67,7 @@ enum {
   IDC_LIB_ADD,
   IDC_LIB_RESTORE,
   IDC_LIB_UPLOAD,
+  IDC_LIB_STREAM,
   IDC_LIB_DOWNLOAD,
   IDC_LIB_COOKIES,
   IDC_LIB_OPENFOLDER,
@@ -87,6 +93,15 @@ static HWND g_height = nullptr;
 static HWND g_fps = nullptr;
 static HWND g_eccCombo = nullptr;
 static HWND g_audioCheck = nullptr;
+static HWND g_compact = nullptr;
+
+static bool CompactVideo() {
+  return SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 2;
+}
+
+static const wchar_t *VideoExtension() {
+  return CompactVideo() ? L".mov" : L".mp4";
+}
 static HFONT g_font = nullptr;
 
 static bool g_busy = false;
@@ -99,10 +114,17 @@ static HWND g_libList = nullptr;
 static HWND g_libStatusLabel = nullptr;
 static std::atomic<bool> g_libBusy(false);
 static HWND g_promptEdit = nullptr;
+static std::wstring g_promptValue;
 static bool g_promptAccepted = false;
 static bool g_promptDone = false;
 
-static void ShowLibraryWindow();
+static void SetLibraryEnabled(bool enabled);
+static void Layout();
+static HWND g_clear, g_copy, g_libraryTitle, g_cancel;
+static ULONGLONG g_started = 0;
+static std::atomic<bool> g_cancelRequested(false);
+static HFONT g_heading, g_mono;
+static HBRUSH g_dark = CreateSolidBrush(RGB(16, 29, 46));
 
 static std::mutex g_logMutex;
 static std::string g_logBuffer;
@@ -200,11 +222,20 @@ static void AppendLogW(const std::wstring &text) {
   if (g_log == nullptr || text.empty()) {
     return;
   }
-  const int length = GetWindowTextLengthW(g_log);
+  int length = GetWindowTextLengthW(g_log);
+  if (length > 500000) {
+    SendMessageW(g_log, EM_SETSEL, 0, 100000);
+    SendMessageW(g_log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
+    length = GetWindowTextLengthW(g_log);
+  }
+  static const std::wregex address(L"https?://[^\\s]+");
+  const auto safe = std::regex_replace(text, address, L"[URL]");
+
   SendMessageW(g_log, EM_SETSEL, static_cast<WPARAM>(length),
                static_cast<LPARAM>(length));
   SendMessageW(g_log, EM_REPLACESEL, FALSE,
-               reinterpret_cast<LPARAM>(text.c_str()));
+               reinterpret_cast<LPARAM>(safe.c_str()));
+  SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
 }
 
 static void DrainLog() {
@@ -216,7 +247,12 @@ static void DrainLog() {
     }
     pending.swap(g_logBuffer);
   }
-  AppendLogW(ToWide(pending, CP_ACP));
+  std::string lines;
+  for (char c : pending) {
+    if (c == '\n') lines += '\r';
+    lines += c;
+  }
+  AppendLogW(ToWide(lines, CP_ACP));
 }
 
 static void SetStatus(const std::wstring &text) {
@@ -308,7 +344,7 @@ static void EnableControls(bool enable) {
   HWND controls[] = {g_modeEnc,   g_modeDec,     g_input,  g_browseInput,
                      g_video,    g_browseVideo, g_outDir, g_browseOutDir,
                      g_width,    g_height,      g_fps,    g_eccCombo,
-                     g_audioCheck, g_start};
+                     g_audioCheck, g_compact, g_start};
   for (HWND control : controls) {
     if (control != nullptr) {
       EnableWindow(control, state);
@@ -326,7 +362,8 @@ static void EnableControls(bool enable) {
     EnableWindow(g_height, encrypt);
     EnableWindow(g_fps, encrypt);
     EnableWindow(g_eccCombo, encrypt);
-    EnableWindow(g_audioCheck, encrypt);
+    EnableWindow(g_compact, encrypt);
+    EnableWindow(g_audioCheck, encrypt && !CompactVideo());
   }
 }
 
@@ -368,7 +405,7 @@ static DWORD WINAPI WorkerProc(LPVOID parameter) {
 }
 
 static void StartJob() {
-  if (g_busy) {
+  if (g_busy || g_libBusy) {
     return;
   }
 
@@ -392,22 +429,31 @@ static void StartJob() {
   options->fps = 0;
   options->inputFile = ToAnsi(inputPath);
   options->progress = [](int percent) {
+    if (percent % 5 == 0) logger::info("Progress: " + std::to_string(percent) + "%");
     PostMessageW(g_main, WM_APP_PROGRESS, static_cast<WPARAM>(percent), 0);
   };
 
   if (encrypt) {
     std::wstring videoPath = TrimW(GetTextW(g_video));
     if (videoPath.empty()) {
-      videoPath = DirOf(inputPath) + L"\\output.mp4";
+      videoPath = DirOf(inputPath) + L"\\output" + VideoExtension();
     }
+    auto ext = std::filesystem::path(videoPath).extension().wstring();
+    if (ext.empty()) videoPath += VideoExtension();
+    else if (_wcsicmp(ext.c_str(), VideoExtension()) != 0) {
+      delete options;
+      SetStatus(L"Проверьте расширение и режим MOV");
+      return;
+    }
+    options->compactMp4 = SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 1;
     options->outputFile = ToAnsi(videoPath);
     options->width = GetIntW(g_width, 1920);
     options->height = GetIntW(g_height, 1080);
     options->fps = GetIntW(g_fps, 30);
 
-    static const int eccValues[] = {32, 64, 16, 0};
+    static const int eccValues[] = {64, 32, 16, 0};
     options->eccParity = ComboValue(g_eccCombo, eccValues, 4, 0);
-    options->useAudio =
+    options->useAudio = !CompactVideo() &&
         SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (options->width < 16 || options->height < 16 || options->fps < 1) {
       delete options;
@@ -424,6 +470,7 @@ static void StartJob() {
   }
 
   g_busy = true;
+  SetLibraryEnabled(false);
   EnableControls(false);
   SendMessageW(g_progress, PBM_SETPOS, 0, 0);
   SetStatus(encrypt ? L"Идёт шифрование…" : L"Идёт расшифрование…");
@@ -434,6 +481,7 @@ static void StartJob() {
   if (g_thread == nullptr) {
     delete options;
     g_busy = false;
+    SetLibraryEnabled(true);
     EnableControls(true);
     SetStatus(L"Не удалось запустить поток");
   }
@@ -441,6 +489,15 @@ static void StartJob() {
 
 static void OnCommand(int id, int notification) {
   switch (id) {
+  case IDC_COMPACT:
+    if (notification == CBN_SELCHANGE) {
+      auto current = std::filesystem::path(TrimW(GetTextW(g_video)));
+      if (!current.empty())
+        SetWindowTextW(g_video, current.replace_extension(VideoExtension()).c_str());
+      EnableWindow(g_audioCheck, !CompactVideo());
+      SetStatus(CompactVideo() ? L"MOV • без звука, FFmpeg" : L"MP4 • H.264");
+    }
+    break;
   case IDC_MODE_ENC:
   case IDC_MODE_DEC:
     if (notification == BN_CLICKED && !g_busy) {
@@ -459,7 +516,7 @@ static void OnCommand(int id, int notification) {
     if (BrowseOpenFile(g_main, L"Все файлы\0*.*\0", path)) {
       SetWindowTextW(g_input, path.c_str());
       if (TrimW(GetTextW(g_video)).empty()) {
-        SetWindowTextW(g_video, (DirOf(path) + L"\\output.mp4").c_str());
+        SetWindowTextW(g_video, (DirOf(path) + L"\\output" + VideoExtension()).c_str());
       }
     }
     break;
@@ -470,11 +527,11 @@ static void OnCommand(int id, int notification) {
         g_modeEnc == nullptr ||
         SendMessageW(g_modeEnc, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (encrypt) {
-      if (BrowseSaveFile(g_main, L"Видео (*.mp4)\0*.mp4\0Все файлы\0*.*\0",
-                         L"mp4", path)) {
+      const auto filter = CompactVideo() ? L"Видео MOV\0*.mov\0" : L"Видео MP4\0*.mp4\0";
+      if (BrowseSaveFile(g_main, filter, VideoExtension() + 1, path)) {
         SetWindowTextW(g_video, path.c_str());
       }
-    } else if (BrowseOpenFile(g_main, L"Видео (*.mp4)\0*.mp4\0Все файлы\0*.*\0",
+    } else if (BrowseOpenFile(g_main, L"Видео MP4 и MOV\0*.mp4;*.mov\0Все файлы\0*.*\0",
                               path)) {
       SetWindowTextW(g_input, path.c_str());
     }
@@ -492,10 +549,19 @@ static void OnCommand(int id, int notification) {
       StartJob();
     }
     break;
-  case IDC_LIBRARY_BUTTON:
-    if (notification == BN_CLICKED) {
-      ShowLibraryWindow();
-    }
+  case IDC_CANCEL:
+    g_cancelRequested = true;
+    EnableWindow(g_cancel, FALSE);
+    SetStatus(L"Отмена после завершения чтения блока…");
+    logger::info("Cancellation requested. Waiting for current read.");
+    break;
+  case IDC_CLEAR_LOG:
+    SetWindowTextW(g_log, L"");
+    break;
+  case IDC_COPY_LOG:
+    SendMessageW(g_log, EM_SETSEL, 0, -1);
+    SendMessageW(g_log, WM_COPY, 0, 0);
+    SendMessageW(g_log, EM_SETSEL, -1, -1);
     break;
   default:
     break;
@@ -511,6 +577,30 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
   case WM_COMMAND:
     OnCommand(LOWORD(wParam), HIWORD(wParam));
     break;
+  case WM_TIMER:
+    if (wParam == 1 && g_libBusy && !g_cancelRequested) {
+      auto seconds = (GetTickCount64() - g_started) / 1000;
+      SetStatus(L"В библиотеке   •   " + std::to_wstring(seconds / 60) +
+                L" мин " + std::to_wstring(seconds % 60) + L" с");
+    }
+    return 0;
+  case WM_GETMINMAXINFO: {
+    auto *limits = reinterpret_cast<MINMAXINFO *>(lParam);
+    limits->ptMinTrackSize = {1040, 650};
+    return 0;
+  }
+  case WM_SIZE:
+    Layout();
+    return 0;
+  case WM_CTLCOLORSTATIC:
+  case WM_CTLCOLOREDIT:
+    if (reinterpret_cast<HWND>(lParam) == g_log) {
+      auto dc = reinterpret_cast<HDC>(wParam);
+      SetTextColor(dc, RGB(186, 239, 221));
+      SetBkColor(dc, RGB(16, 29, 46));
+      return reinterpret_cast<LRESULT>(g_dark);
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
   case WM_APP_PROGRESS:
     SendMessageW(g_progress, PBM_SETPOS, wParam, 0);
     break;
@@ -541,20 +631,15 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
     }
     delete error;
     g_busy = false;
+    SetLibraryEnabled(true);
     EnableControls(true);
     break;
   }
   case WM_CLOSE:
-    if (g_busy) {
-      if (MessageBoxW(window, L"Операция ещё выполняется. Закрыть программу?",
-                      L"yt-storage", MB_ICONQUESTION | MB_YESNO) != IDYES) {
-        return 0;
-      }
-      if (g_thread != nullptr) {
-        TerminateThread(g_thread, 0);
-        CloseHandle(g_thread);
-        g_thread = nullptr;
-      }
+    if (g_busy || g_libBusy) {
+      MessageBoxW(window, L"Дождитесь завершения операции перед выходом.",
+                  L"yt-storage", MB_ICONINFORMATION);
+      return 0;
     }
     DestroyWindow(window);
     break;
@@ -563,6 +648,9 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
       DeleteObject(g_font);
       g_font = nullptr;
     }
+    DeleteObject(g_mono);
+    DeleteObject(g_heading);
+    DeleteObject(g_dark);
     PostQuitMessage(0);
     break;
   default:
@@ -605,6 +693,7 @@ static std::wstring FormatSize(uint64_t bytes) {
 }
 
 static void SetLibStatus(const std::wstring &text) {
+  AppendLogW(L"[" + ToWide(NowStamp(), CP_ACP) + L"] " + text + L"\r\n");
   if (g_libStatusLabel != nullptr) {
     SetWindowTextW(g_libStatusLabel, text.c_str());
   }
@@ -624,7 +713,8 @@ static void SetupLibraryColumns() {
     item.pszText = const_cast<wchar_t *>(columns[i].title);
     item.cx = columns[i].width;
     item.iSubItem = i;
-    ListView_InsertColumn(g_libList, i, &item);
+    SendMessageW(g_libList, LVM_INSERTCOLUMNW, static_cast<WPARAM>(i),
+                 reinterpret_cast<LPARAM>(&item));
   }
 }
 
@@ -633,7 +723,7 @@ static void LibraryRefresh() {
     return;
   }
   SendMessageW(g_libList, WM_SETREDRAW, FALSE, 0);
-  ListView_DeleteAllItems(g_libList);
+  SendMessageW(g_libList, LVM_DELETEALLITEMS, 0, 0);
   int row = 0;
   for (const auto &entry : g_library.entries()) {
     std::wstring name = ToWide(entry.name, CP_ACP);
@@ -642,7 +732,7 @@ static void LibraryRefresh() {
     item.mask = LVIF_TEXT;
     item.iItem = row;
     item.pszText = name.empty() ? const_cast<wchar_t *>(L"—") : &name[0];
-    ListView_InsertItem(g_libList, &item);
+    SendMessageW(g_libList, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
 
     std::wstring size = FormatSize(entry.bytes);
     std::wstring date = ToWide(entry.date, CP_ACP);
@@ -679,6 +769,7 @@ static void SetLibraryEnabled(bool enabled) {
   HWND controls[] = {GetDlgItem(g_libWindow, IDC_LIB_ADD),
                      GetDlgItem(g_libWindow, IDC_LIB_RESTORE),
                      GetDlgItem(g_libWindow, IDC_LIB_UPLOAD),
+                     GetDlgItem(g_libWindow, IDC_LIB_STREAM),
                      GetDlgItem(g_libWindow, IDC_LIB_DOWNLOAD),
                      GetDlgItem(g_libWindow, IDC_LIB_COOKIES),
                      GetDlgItem(g_libWindow, IDC_LIB_OPENFOLDER)};
@@ -694,6 +785,8 @@ static LRESULT CALLBACK PromptProc(HWND window, UINT message, WPARAM wParam,
   switch (message) {
   case WM_COMMAND:
     if (LOWORD(wParam) == 1) {
+      // Read the value before the edit control is destroyed with the window.
+      g_promptValue = TrimW(GetTextW(g_promptEdit));
       g_promptAccepted = true;
       DestroyWindow(window);
     } else if (LOWORD(wParam) == 2) {
@@ -712,8 +805,25 @@ static LRESULT CALLBACK PromptProc(HWND window, UINT message, WPARAM wParam,
   return DefWindowProcW(window, message, wParam, lParam);
 }
 
+static std::wstring ReadClipboardText(HWND owner) {
+  std::wstring text;
+  if (!OpenClipboard(owner)) {
+    return text;
+  }
+  if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+    if (const wchar_t *pointer =
+            static_cast<const wchar_t *>(GlobalLock(data))) {
+      text = pointer;
+      GlobalUnlock(data);
+    }
+  }
+  CloseClipboard();
+  return TrimW(text);
+}
+
 static bool PromptText(HWND owner, const wchar_t *caption,
-                       const wchar_t *label, std::wstring &out) {
+                       const wchar_t *label, std::wstring &out,
+                       const std::wstring &initial = std::wstring()) {
   WNDCLASSW windowClass;
   ZeroMemory(&windowClass, sizeof(windowClass));
   windowClass.lpfnWndProc = PromptProc;
@@ -736,7 +846,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
   HWND labelControl = CreateWindowExW(0, L"STATIC", label, WS_CHILD | WS_VISIBLE,
                                       16, 14, 430, 20, window, nullptr, g_inst,
                                       nullptr);
-  g_promptEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+  g_promptEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initial.c_str(),
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP |
                                      ES_AUTOHSCROLL,
                                  16, 40, 430, 26, window,
@@ -753,6 +863,9 @@ static bool PromptText(HWND owner, const wchar_t *caption,
                   nullptr);
   if (g_font != nullptr) {
     SendMessageW(labelControl, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+    if (!initial.empty()) {
+      SendMessageW(g_promptEdit, EM_SETSEL, 0, -1);
+    }
     SendMessageW(g_promptEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
     SendMessageW(ok, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
     SendMessageW(GetDlgItem(window, 2), WM_SETFONT,
@@ -761,6 +874,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
 
   g_promptAccepted = false;
   g_promptDone = false;
+  g_promptValue.clear();
   EnableWindow(owner, FALSE);
   ShowWindow(window, SW_SHOW);
   SetFocus(g_promptEdit);
@@ -773,7 +887,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
     }
   }
   if (g_promptAccepted) {
-    out = TrimW(GetTextW(g_promptEdit));
+    out = g_promptValue;
   }
   EnableWindow(owner, TRUE);
   SetActiveWindow(owner);
@@ -781,7 +895,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
 }
 
 struct library_job {
-  int kind = 0; // 1 add, 2 restore, 3 upload, 4 download
+  int kind = 0; // 1 add, 2 restore, 3 upload, 4 download, 5 stream
   std::string file;
   std::string title;
   std::string url;
@@ -790,8 +904,9 @@ struct library_job {
   int width = 1280;
   int height = 720;
   int fps = 30;
-  int ecc = 32;
-  bool audio = true;
+  int ecc = 64;
+  bool audio = false;
+  bool compactMp4 = false;
 };
 
 static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
@@ -799,6 +914,9 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
   bool ok = false;
   std::wstring message;
   try {
+    logger::info("Library job started. Destination: " + job->output);
+    if (job->kind == 3) logger::info("YouTube: uploading unlisted video");
+    if (job->kind == 4) logger::info("yt-dlp: downloading video to library");
     if (job->kind == 1) {
       yt::options options;
       options.inputFile = job->file;
@@ -808,6 +926,11 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       options.fps = job->fps;
       options.eccParity = job->ecc;
       options.useAudio = job->audio;
+      options.compactMp4 = job->compactMp4;
+      options.progress = [](int percent) {
+        PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
+        if (percent % 5 == 0) logger::info("Encode/verify: " + std::to_string(percent) + "%");
+      };
       yt::Encrypter encrypter;
       encrypter.encrypt(options);
 
@@ -823,14 +946,26 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       g_library.save();
       ok = true;
       message = L"Файл добавлен в библиотеку";
-    } else if (job->kind == 2) {
+    } else if (job->kind == 2 || job->kind == 5) {
       yt::options options;
       options.inputFile = job->file;
       options.outputDir = job->output;
-      yt::Decrypter decrypter;
-      decrypter.decrypt(options);
+      options.progress = [](int percent) {
+        PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
+        auto *text = new std::wstring(L"Восстановление файла: " +
+                                      std::to_wstring(percent) + L"%");
+        if (!PostMessageW(g_libWindow, WM_APP_LIB_PROGRESS, 0,
+                          reinterpret_cast<LPARAM>(text))) delete text;
+      };
+      if (job->kind == 5) {
+        options.cancelled = [] { return g_cancelRequested.load(); };
+        yt::youtube::restore(job->cookies, options);
+      } else {
+        yt::Decrypter decrypter;
+        decrypter.decrypt(options);
+      }
       ok = true;
-      message = L"Файл восстановлен в " + ToWide(job->output, CP_ACP);
+      message = L"Файл восстановлен в " + ToWide(options.outputFile, CP_ACP);
     } else if (job->kind == 3) {
       const auto result =
           yt::youtube::upload(job->cookies, job->file, job->title, "UNLISTED");
@@ -848,7 +983,19 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       }
     } else if (job->kind == 4) {
       std::string error;
-      if (yt::youtube::download(job->cookies, job->url, job->output, error)) {
+      auto progress = [](int percent) {
+        PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
+        auto *payload = new std::wstring(L"Скачивание с YouTube: " +
+                                         std::to_wstring(percent) + L"%");
+        if (IsWindow(g_libWindow)) {
+          PostMessageW(g_libWindow, WM_APP_LIB_PROGRESS, 0,
+                       reinterpret_cast<LPARAM>(payload));
+        } else {
+          delete payload;
+        }
+      };
+      if (yt::youtube::download(job->cookies, job->url, job->output, error,
+                                progress)) {
         yt::library_entry entry;
         entry.file = job->output;
         entry.name = job->title;
@@ -862,7 +1009,12 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
         ok = true;
         message = L"Видео скачано";
       } else {
-        message = L"Скачивание не удалось: " + ToWide(error, CP_ACP);
+        std::string shortError = error;
+        const size_t start = shortError.find("ERROR:");
+        if (start != std::string::npos) {
+          shortError = shortError.substr(start);
+        }
+        message = L"Скачивание не удалось: " + ToWide(shortError, CP_ACP);
       }
     }
   } catch (const std::exception &error) {
@@ -887,12 +1039,22 @@ static void StartLibraryJob(library_job *job, const std::wstring &status) {
     return;
   }
   g_libBusy = true;
+  g_started = GetTickCount64();
+  g_cancelRequested = false;
+  EnableWindow(g_cancel, job->kind == 5);
+  SetTimer(g_main, 1, 1000, nullptr);
+  EnableControls(false);
+  SendMessageW(g_progress, PBM_SETPOS, 0, 0);
+  SetStatus(L"Операция в библиотеке…");
   SetLibraryEnabled(false);
   SetLibStatus(status);
   HANDLE thread = CreateThread(nullptr, 0, LibraryWorkerProc, job, 0, nullptr);
   if (thread == nullptr) {
     delete job;
+    KillTimer(g_main, 1);
+    EnableWindow(g_cancel, FALSE);
     g_libBusy = false;
+    EnableControls(true);
     SetLibraryEnabled(true);
     SetLibStatus(L"Не удалось запустить операцию");
     return;
@@ -914,7 +1076,7 @@ static std::string LibraryCookiePath() {
 }
 
 static void LibraryCommand(int id) {
-  if (g_libBusy) {
+  if (g_libBusy || g_busy) {
     return;
   }
   switch (id) {
@@ -929,13 +1091,14 @@ static void LibraryCommand(int id) {
     job->file = ToAnsi(path);
     job->title = ToAnsi(name);
     job->output =
-        ToAnsi(g_exeDir + L"\\videos\\" + ToWide(FileStamp(), CP_ACP) + L".mp4");
+        ToAnsi(g_exeDir + L"\\videos\\" + ToWide(FileStamp(), CP_ACP) + VideoExtension());
     job->width = GetIntW(g_width, 1920);
     job->height = GetIntW(g_height, 1080);
     job->fps = GetIntW(g_fps, 30);
-    static const int eccValues[] = {32, 64, 16, 0};
+    static const int eccValues[] = {64, 32, 16, 0};
     job->ecc = ComboValue(g_eccCombo, eccValues, 4, 0);
-    job->audio = SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    job->compactMp4 = SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 1;
+    job->audio = !CompactVideo() && SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
     StartLibraryJob(job, L"Шифрование файла в видео…");
     break;
   }
@@ -972,10 +1135,36 @@ static void LibraryCommand(int id) {
     StartLibraryJob(job, L"Загрузка на YouTube…");
     break;
   }
+  case IDC_LIB_STREAM: {
+    const auto row = SelectedLibraryRow();
+    std::wstring initial, link;
+    if (row >= 0)
+      initial = ToWide(g_library.entries()[static_cast<size_t>(row)].videoId, CP_ACP);
+    if (initial.empty()) initial = ReadClipboardText(g_libWindow);
+    if (!PromptText(g_main, L"Восстановить без сохранения видео",
+                    L"Ссылка YouTube или ID видео:", link, initial)) return;
+    auto *job = new library_job();
+    job->kind = 5;
+    job->file = ToAnsi(link);
+    job->cookies = LibraryCookiePath();
+    job->output = ToAnsi(g_exeDir + L"\\files");
+    StartLibraryJob(job, L"Подключение к YouTube…");
+    break;
+  }
   case IDC_LIB_DOWNLOAD: {
+    if (yt::youtube::ytDlpPath().empty()) {
+      SetLibStatus(L"Не найден yt-dlp.exe: положите его рядом с программой");
+      return;
+    }
+    if (!yt::youtube::hasCookies(LibraryCookiePath())) {
+      SetLibStatus(L"Нужен cookies.txt: нажмите «cookies.txt…» (YouTube требует вход)");
+      return;
+    }
     std::wstring url;
-    if (!PromptText(g_libWindow, L"Скачать с YouTube",
-                    L"Ссылка на видео или его id:", url)) {
+    if (!PromptText(g_main, L"Скачать с YouTube",
+                    L"Ссылка на видео или его id:", url,
+                    ReadClipboardText(g_libWindow))) {
+      SetLibStatus(L"Скачивание отменено");
       return;
     }
     std::wstring link = url;
@@ -1031,10 +1220,11 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
       }
       return control;
     };
-    button(L"Добавить файл…", 8, 132, IDC_LIB_ADD);
-    button(L"Восстановить", 146, 122, IDC_LIB_RESTORE);
-    button(L"Загрузить на YouTube", 274, 160, IDC_LIB_UPLOAD);
-    button(L"Скачать с YouTube", 440, 156, IDC_LIB_DOWNLOAD);
+    button(L"Добавить…", 8, 94, IDC_LIB_ADD);
+    button(L"Восстановить", 106, 112, IDC_LIB_RESTORE);
+    button(L"На YouTube", 222, 102, IDC_LIB_UPLOAD);
+    button(L"Файл из YouTube", 328, 140, IDC_LIB_STREAM);
+    button(L"Скачать видео", 472, 124, IDC_LIB_DOWNLOAD);
     button(L"cookies.txt…", 602, 110, IDC_LIB_COOKIES);
     button(L"Открыть папку", 718, 120, IDC_LIB_OPENFOLDER);
 
@@ -1045,8 +1235,8 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LIB_LIST)), g_inst,
         nullptr);
     if (g_libList != nullptr) {
-      ListView_SetExtendedListViewStyle(
-          g_libList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+      SendMessageW(g_libList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                   LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
       if (g_font != nullptr) {
         SendMessageW(g_libList, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
       }
@@ -1067,6 +1257,7 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
       RECT client;
       GetClientRect(window, &client);
       MoveWindow(g_libList, 8, 44, client.right - 16, client.bottom - 76, TRUE);
+      ListView_SetColumnWidth(g_libList, 0, std::max(250L, client.right - 635));
       if (g_libStatusLabel != nullptr) {
         MoveWindow(g_libStatusLabel, 12, client.bottom - 26, client.right - 24,
                    20, TRUE);
@@ -1084,15 +1275,29 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
     }
     break;
   }
+  case WM_APP_LIB_PROGRESS: {
+    std::wstring *text = reinterpret_cast<std::wstring *>(lParam);
+    if (text != nullptr) {
+      SetLibStatus(*text);
+      delete text;
+    }
+    break;
+  }
   case WM_APP_LIB_DONE: {
     std::wstring *text = reinterpret_cast<std::wstring *>(lParam);
     const bool succeeded = wParam != 0;
+    DrainLog();
+    SendMessageW(g_progress, PBM_SETPOS, succeeded ? 100 : 0, 0);
+    SetStatus(succeeded ? L"Готово" : L"Ошибка — см. консоль");
     if (text != nullptr) {
       SetLibStatus(*text);
       delete text;
     }
     LibraryRefresh();
+    KillTimer(g_main, 1);
+    EnableWindow(g_cancel, FALSE);
     g_libBusy = false;
+    EnableControls(true);
     SetLibraryEnabled(true);
     break;
   }
@@ -1110,31 +1315,38 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
   return 0;
 }
 
-static void ShowLibraryWindow() {
-  if (g_libWindow != nullptr) {
-    SetForegroundWindow(g_libWindow);
-    return;
-  }
-  RECT rect = {0, 0, 846, 466};
-  AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
-  HWND window = CreateWindowExW(
-      0, L"YtStorageLibraryWindow",
-      L"Библиотека — загруженные видео",
-      WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left,
-      rect.bottom - rect.top, nullptr, nullptr, g_inst, nullptr);
-  if (window != nullptr) {
-    ShowWindow(window, SW_SHOW);
-    UpdateWindow(window);
-  }
+static void Layout() {
+  if (!g_libWindow || !g_log) return;
+  RECT r{};
+  GetClientRect(g_main, &r);
+  const int split = std::max(328L, r.bottom * 48 / 100);
+  MoveWindow(g_clear, r.right - 106, 10, 90, 26, TRUE);
+  MoveWindow(g_copy, r.right - 214, 10, 102, 26, TRUE);
+  MoveWindow(g_log, 662, 44, r.right - 678, split - 60, TRUE);
+  MoveWindow(g_libraryTitle, 16, split, 400, 26, TRUE);
+  MoveWindow(g_libWindow, 8, split + 26, r.right - 16, r.bottom - split - 30, TRUE);
+}
+
+static HWND Heading(const wchar_t *title, int x, int y, int w) {
+  HWND label = MakeControl(L"STATIC", title, SS_LEFT, x, y, w, 26, -1);
+  SendMessageW(label, WM_SETFONT, reinterpret_cast<WPARAM>(g_heading), TRUE);
+  return label;
 }
 
 static void BuildUi() {
+  g_heading = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+      0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+  g_mono = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+      0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+  Heading(L"Конвертер", 16, 10, 300);
+  Heading(L"Консоль", 662, 10, 120);
+  g_libraryTitle = Heading(L"Библиотека и YouTube", 16, 320, 400);
   // Mode
-  g_modeEnc = MakeControl(L"BUTTON", L"Файл → видео (шифрование)",
-                          WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 16, 12,
-                          300, 20, IDC_MODE_ENC);
-  g_modeDec = MakeControl(L"BUTTON", L"Видео → файл (расшифрование)",
-                          WS_TABSTOP | BS_AUTORADIOBUTTON, 16, 34, 300, 20,
+  g_modeEnc = MakeControl(L"BUTTON", L"Файл → видео",
+                          WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 16, 40,
+                          150, 20, IDC_MODE_ENC);
+  g_modeDec = MakeControl(L"BUTTON", L"Видео → файл",
+                          WS_TABSTOP | BS_AUTORADIOBUTTON, 170, 40, 300, 20,
                           IDC_MODE_DEC);
 
   // Input file
@@ -1178,11 +1390,11 @@ static void BuildUi() {
                            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
                            160, 196, 280, 200, IDC_ECC);
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(L"14% — надёжно"));
+               reinterpret_cast<LPARAM>(L"64 байта — усиленная защита"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(L"25% — максимум"));
+               reinterpret_cast<LPARAM>(L"32 байта — стандартная"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(L"7% — быстрее"));
+               reinterpret_cast<LPARAM>(L"16 байт — экономичная"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
                reinterpret_cast<LPARAM>(L"выключена"));
   SendMessageW(g_eccCombo, CB_SETCURSEL, 0, 0);
@@ -1190,28 +1402,46 @@ static void BuildUi() {
   g_audioCheck = MakeControl(L"BUTTON", L"Данные в звуке",
                              WS_TABSTOP | BS_AUTOCHECKBOX, 434, 166, 200, 22,
                              IDC_AUDIO);
-  SendMessageW(g_audioCheck, BM_SETCHECK, BST_CHECKED, 0);
+  SendMessageW(g_audioCheck, BM_SETCHECK, BST_UNCHECKED, 0);
+
+  g_compact = MakeControl(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST,
+                          450, 196, 190, 160, IDC_COMPACT);
+  for (auto label : {L"MP4 • стандарт", L"MP4 • компактный", L"MOV • без потерь"})
+    SendMessageW(g_compact, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+  SendMessageW(g_compact, CB_SETCURSEL, 0, 0);
 
   // Start + status
   g_start = MakeControl(L"BUTTON", L"Начать", WS_TABSTOP | BS_DEFPUSHBUTTON,
                         16, 234, 150, 30, IDC_START);
-  g_status = MakeControl(L"STATIC", L"Готово к работе", SS_LEFT, 182, 241, 340,
+  g_status = MakeControl(L"STATIC", L"Готово к работе", SS_LEFT, 182, 241, 315,
                          20, IDC_STATUS);
-  MakeControl(L"BUTTON", L"Библиотека…", WS_TABSTOP | BS_PUSHBUTTON, 520, 234,
-              120, 30, IDC_LIBRARY_BUTTON);
+  g_cancel = MakeControl(L"BUTTON", L"Отменить поток", WS_TABSTOP, 500, 234, 140, 30, IDC_CANCEL);
+  EnableWindow(g_cancel, FALSE);
+  g_clear = MakeControl(L"BUTTON", L"Очистить", WS_TABSTOP, 0, 0, 90, 26, IDC_CLEAR_LOG);
+  g_copy = MakeControl(L"BUTTON", L"Копировать", WS_TABSTOP, 0, 0, 102, 26, IDC_COPY_LOG);
 
   // Progress + log
   g_progress = MakeControl(PROGRESS_CLASSW, L"", WS_BORDER, 16, 276, 624, 18,
                            IDC_PROGRESS);
   SendMessageW(g_progress, PBM_SETRANGE32, 0, 100);
-  MakeControl(L"STATIC", L"Журнал:", SS_LEFT, 16, 300, 100, 20, -1);
+
   g_log = MakeControl(L"EDIT", L"",
                       WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
                           WS_VSCROLL,
                       16, 320, 624, 246, IDC_LOG);
 
+  SendMessageW(g_log, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), TRUE);
+  SendMessageW(g_log, EM_SETLIMITTEXT, 1000000, 0);
+  SendMessageW(g_log, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(10, 10));
   SendMessageW(g_modeEnc, BM_SETCHECK, BST_CHECKED, 0);
   EnableControls(true);
+  CreateWindowExW(WS_EX_CONTROLPARENT, L"YtStorageLibraryWindow", L"",
+      WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 8, 360, 1000, 270,
+      g_main, nullptr, g_inst, nullptr);
+  Layout();
+  AppendLogW(L"yt-storage   /   Консоль операций\r\n");
+  logger::info("Library entries: " + std::to_string(g_library.entries().size()));
+  logger::info(yt::youtube::ytDlpPath().empty() ? "yt-dlp missing" : "yt-dlp ready");
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
@@ -1222,8 +1452,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   logger::BEAUTIFY = false;
-  std::cout.rdbuf(&g_guiOut);
-  std::cerr.rdbuf(&g_guiErr);
+  auto *originalOut = std::cout.rdbuf(&g_guiOut);
+  auto *originalErr = std::cerr.rdbuf(&g_guiErr);
 
   wchar_t exePath[MAX_PATH] = L"";
   GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -1280,13 +1510,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
   RECT rect;
   rect.left = 0;
   rect.top = 0;
-  rect.right = 660;
-  rect.bottom = 582;
+  RECT work{};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  rect.right = std::clamp(work.right - work.left - 80L, 1024L, 1360L);
+  rect.bottom = std::clamp(work.bottom - work.top - 100L, 610L, 850L);
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
 
   HWND window = CreateWindowExW(
       0, windowClass.lpszClassName, L"yt-storage — хранение файлов в видео",
-      WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, CW_USEDEFAULT,
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
       CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top, nullptr,
       nullptr, instance, nullptr);
 
@@ -1311,6 +1543,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
   }
 
+  std::cout.rdbuf(originalOut);
+  std::cerr.rdbuf(originalErr);
   CoUninitialize();
   return static_cast<int>(message.wParam);
 }
