@@ -325,7 +325,7 @@ static bool BrowseFolder(HWND owner, std::wstring &out) {
   BROWSEINFOW browse;
   ZeroMemory(&browse, sizeof(browse));
   browse.hwndOwner = owner;
-  browse.lpszTitle = L"Выберите папку для результата";
+  browse.lpszTitle = L"Select the output folder";
   browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
   LPITEMIDLIST item = SHBrowseForFolderW(&browse);
   if (item == nullptr) {
@@ -394,7 +394,7 @@ static DWORD WINAPI WorkerProc(LPVOID parameter) {
     message = ToWide(std::string(error.what()), CP_ACP);
   } catch (...) {
     succeeded = false;
-    message = L"Неизвестная ошибка";
+    message = L"Unknown error";
   }
 
   delete options;
@@ -415,11 +415,11 @@ static void StartJob() {
 
   const std::wstring inputPath = TrimW(GetTextW(g_input));
   if (inputPath.empty()) {
-    SetStatus(L"Укажите входной файл");
+    SetStatus(L"Select an input file");
     return;
   }
   if (!FileExistsW(inputPath)) {
-    SetStatus(L"Входной файл не найден");
+    SetStatus(L"Input file not found");
     return;
   }
 
@@ -442,7 +442,7 @@ static void StartJob() {
     if (ext.empty()) videoPath += VideoExtension();
     else if (_wcsicmp(ext.c_str(), VideoExtension()) != 0) {
       delete options;
-      SetStatus(L"Проверьте расширение и режим MOV");
+      SetStatus(L"Check the extension and MOV mode");
       return;
     }
     options->compactMp4 = SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 1;
@@ -457,7 +457,7 @@ static void StartJob() {
         SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (options->width < 16 || options->height < 16 || options->fps < 1) {
       delete options;
-      SetStatus(L"Некорректные размеры или FPS");
+      SetStatus(L"Invalid size or FPS");
       return;
     }
   } else {
@@ -473,9 +473,9 @@ static void StartJob() {
   SetLibraryEnabled(false);
   EnableControls(false);
   SendMessageW(g_progress, PBM_SETPOS, 0, 0);
-  SetStatus(encrypt ? L"Идёт шифрование…" : L"Идёт расшифрование…");
-  AppendLogW(encrypt ? L"\r\n== Файл -> видео ==\r\n"
-                     : L"\r\n== Видео -> файл ==\r\n");
+  SetStatus(encrypt ? L"Encrypting…" : L"Decrypting…");
+  AppendLogW(encrypt ? L"\r\n== File -> video ==\r\n"
+                     : L"\r\n== Video -> file ==\r\n");
 
   g_thread = CreateThread(nullptr, 0, WorkerProc, options, 0, nullptr);
   if (g_thread == nullptr) {
@@ -483,7 +483,7 @@ static void StartJob() {
     g_busy = false;
     SetLibraryEnabled(true);
     EnableControls(true);
-    SetStatus(L"Не удалось запустить поток");
+    SetStatus(L"Failed to start the thread");
   }
 }
 
@@ -495,7 +495,7 @@ static void OnCommand(int id, int notification) {
       if (!current.empty())
         SetWindowTextW(g_video, current.replace_extension(VideoExtension()).c_str());
       EnableWindow(g_audioCheck, !CompactVideo());
-      SetStatus(CompactVideo() ? L"MOV • без звука, FFmpeg" : L"MP4 • H.264");
+      SetStatus(CompactVideo() ? L"MOV • no audio, FFmpeg" : L"MP4 • H.264");
     }
     break;
   case IDC_MODE_ENC:
@@ -508,12 +508,12 @@ static void OnCommand(int id, int notification) {
       SendMessageW(g_modeDec, BM_SETCHECK,
                    id == IDC_MODE_DEC ? BST_CHECKED : BST_UNCHECKED, 0);
       EnableControls(true);
-      SetStatus(L"Готово к работе");
+      SetStatus(L"Ready");
     }
     break;
   case IDC_BROWSE_INPUT: {
     std::wstring path;
-    if (BrowseOpenFile(g_main, L"Все файлы\0*.*\0", path)) {
+    if (BrowseOpenFile(g_main, L"All files\0*.*\0", path)) {
       SetWindowTextW(g_input, path.c_str());
       if (TrimW(GetTextW(g_video)).empty()) {
         SetWindowTextW(g_video, (DirOf(path) + L"\\output" + VideoExtension()).c_str());
@@ -527,11 +527,11 @@ static void OnCommand(int id, int notification) {
         g_modeEnc == nullptr ||
         SendMessageW(g_modeEnc, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (encrypt) {
-      const auto filter = CompactVideo() ? L"Видео MOV\0*.mov\0" : L"Видео MP4\0*.mp4\0";
+      const auto filter = CompactVideo() ? L"MOV video\0*.mov\0" : L"MP4 video\0*.mp4\0";
       if (BrowseSaveFile(g_main, filter, VideoExtension() + 1, path)) {
         SetWindowTextW(g_video, path.c_str());
       }
-    } else if (BrowseOpenFile(g_main, L"Видео MP4 и MOV\0*.mp4;*.mov\0Все файлы\0*.*\0",
+    } else if (BrowseOpenFile(g_main, L"MP4 and MOV video\0*.mp4;*.mov\0All files\0*.*\0",
                               path)) {
       SetWindowTextW(g_input, path.c_str());
     }
@@ -552,7 +552,7 @@ static void OnCommand(int id, int notification) {
   case IDC_CANCEL:
     g_cancelRequested = true;
     EnableWindow(g_cancel, FALSE);
-    SetStatus(L"Отмена после завершения чтения блока…");
+    SetStatus(L"Cancelling after the current block read…");
     logger::info("Cancellation requested. Waiting for current read.");
     break;
   case IDC_CLEAR_LOG:
@@ -580,8 +580,8 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
   case WM_TIMER:
     if (wParam == 1 && g_libBusy && !g_cancelRequested) {
       auto seconds = (GetTickCount64() - g_started) / 1000;
-      SetStatus(L"В библиотеке   •   " + std::to_wstring(seconds / 60) +
-                L" мин " + std::to_wstring(seconds % 60) + L" с");
+      SetStatus(L"Library   •   " + std::to_wstring(seconds / 60) +
+                L" min " + std::to_wstring(seconds % 60) + L" s");
     }
     return 0;
   case WM_GETMINMAXINFO: {
@@ -618,14 +618,14 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
     const bool succeeded = wParam != 0;
     if (succeeded) {
       SendMessageW(g_progress, PBM_SETPOS, 100, 0);
-      SetStatus(L"Готово");
-      AppendLogW(L"Готово.\r\n");
+      SetStatus(L"Done");
+      AppendLogW(L"Done.\r\n");
     } else {
-      SetStatus(L"Ошибка");
+      SetStatus(L"Error");
       if (error != nullptr && !error->empty()) {
-        AppendLogW(L"Ошибка: " + *error + L"\r\n");
+        AppendLogW(L"Error: " + *error + L"\r\n");
       } else {
-        AppendLogW(L"Ошибка выполнения.\r\n");
+        AppendLogW(L"Operation failed.\r\n");
       }
       SendMessageW(g_progress, PBM_SETPOS, 0, 0);
     }
@@ -637,7 +637,7 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam,
   }
   case WM_CLOSE:
     if (g_busy || g_libBusy) {
-      MessageBoxW(window, L"Дождитесь завершения операции перед выходом.",
+      MessageBoxW(window, L"Wait for the operation to finish before exiting.",
                   L"yt-storage", MB_ICONINFORMATION);
       return 0;
     }
@@ -682,11 +682,11 @@ static std::string FileStamp() {
 static std::wstring FormatSize(uint64_t bytes) {
   wchar_t buffer[64];
   if (bytes >= 1024ull * 1024ull * 1024ull) {
-    swprintf(buffer, 64, L"%.2f ГБ", bytes / 1073741824.0);
+    swprintf(buffer, 64, L"%.2f GB", bytes / 1073741824.0);
   } else if (bytes >= 1024ull * 1024ull) {
-    swprintf(buffer, 64, L"%.1f МБ", bytes / 1048576.0);
+    swprintf(buffer, 64, L"%.1f MB", bytes / 1048576.0);
   } else {
-    swprintf(buffer, 64, L"%llu КБ",
+    swprintf(buffer, 64, L"%llu KB",
              static_cast<unsigned long long>(bytes / 1024));
   }
   return buffer;
@@ -704,8 +704,8 @@ static void SetupLibraryColumns() {
     const wchar_t *title;
     int width;
   };
-  const column columns[] = {{L"Имя", 250}, {L"Размер", 90}, {L"Дата", 130},
-                            {L"Статус", 240}, {L"YouTube", 130}};
+  const column columns[] = {{L"Name", 250}, {L"Size", 90}, {L"Date", 130},
+                            {L"Status", 240}, {L"YouTube", 130}};
   for (int i = 0; i < 5; i++) {
     LVCOLUMNW item;
     ZeroMemory(&item, sizeof(item));
@@ -857,7 +857,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
                             270, 80, 80, 28, window,
                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(1)),
                             g_inst, nullptr);
-  CreateWindowExW(0, L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+  CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                   360, 80, 86, 28, window,
                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(2)), g_inst,
                   nullptr);
@@ -939,20 +939,20 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       entry.name = job->title;
       entry.title = job->title;
       entry.date = NowStamp();
-      entry.status = "Зашифровано";
+      entry.status = "Encrypted";
       std::error_code ec;
       entry.bytes = std::filesystem::file_size(job->output, ec);
       g_library.add(entry);
       g_library.save();
       ok = true;
-      message = L"Файл добавлен в библиотеку";
+      message = L"File added to library";
     } else if (job->kind == 2 || job->kind == 5) {
       yt::options options;
       options.inputFile = job->file;
       options.outputDir = job->output;
       options.progress = [](int percent) {
         PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
-        auto *text = new std::wstring(L"Восстановление файла: " +
+        auto *text = new std::wstring(L"Restoring file: " +
                                       std::to_wstring(percent) + L"%");
         if (!PostMessageW(g_libWindow, WM_APP_LIB_PROGRESS, 0,
                           reinterpret_cast<LPARAM>(text))) delete text;
@@ -965,7 +965,7 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
         decrypter.decrypt(options);
       }
       ok = true;
-      message = L"Файл восстановлен в " + ToWide(options.outputFile, CP_ACP);
+      message = L"File restored to " + ToWide(options.outputFile, CP_ACP);
     } else if (job->kind == 3) {
       const auto result =
           yt::youtube::upload(job->cookies, job->file, job->title, "UNLISTED");
@@ -973,19 +973,19 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
         const long long index = g_library.indexOfFile(job->file);
         if (index >= 0) {
           g_library.entries()[static_cast<size_t>(index)].videoId = result.videoId;
-          g_library.entries()[static_cast<size_t>(index)].status = "Загружено";
+          g_library.entries()[static_cast<size_t>(index)].status = "Uploaded";
           g_library.save();
         }
         ok = true;
-        message = L"Загружено: youtu.be/" + ToWide(result.videoId, CP_ACP);
+        message = L"Uploaded: youtu.be/" + ToWide(result.videoId, CP_ACP);
       } else {
-        message = L"Загрузка не удалась: " + ToWide(result.error, CP_ACP);
+        message = L"Upload failed: " + ToWide(result.error, CP_ACP);
       }
     } else if (job->kind == 4) {
       std::string error;
       auto progress = [](int percent) {
         PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
-        auto *payload = new std::wstring(L"Скачивание с YouTube: " +
+        auto *payload = new std::wstring(L"Downloading from YouTube: " +
                                          std::to_wstring(percent) + L"%");
         if (IsWindow(g_libWindow)) {
           PostMessageW(g_libWindow, WM_APP_LIB_PROGRESS, 0,
@@ -1001,26 +1001,26 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
         entry.name = job->title;
         entry.title = job->title;
         entry.date = NowStamp();
-        entry.status = "Скачано с YouTube";
+        entry.status = "Downloaded from YouTube";
         std::error_code ec;
         entry.bytes = std::filesystem::file_size(job->output, ec);
         g_library.add(entry);
         g_library.save();
         ok = true;
-        message = L"Видео скачано";
+        message = L"Video downloaded";
       } else {
         std::string shortError = error;
         const size_t start = shortError.find("ERROR:");
         if (start != std::string::npos) {
           shortError = shortError.substr(start);
         }
-        message = L"Скачивание не удалось: " + ToWide(shortError, CP_ACP);
+        message = L"Download failed: " + ToWide(shortError, CP_ACP);
       }
     }
   } catch (const std::exception &error) {
     message = ToWide(std::string(error.what()), CP_ACP);
   } catch (...) {
-    message = L"Неизвестная ошибка";
+    message = L"Unknown error";
   }
 
   delete job;
@@ -1045,7 +1045,7 @@ static void StartLibraryJob(library_job *job, const std::wstring &status) {
   SetTimer(g_main, 1, 1000, nullptr);
   EnableControls(false);
   SendMessageW(g_progress, PBM_SETPOS, 0, 0);
-  SetStatus(L"Операция в библиотеке…");
+  SetStatus(L"Library operation…");
   SetLibraryEnabled(false);
   SetLibStatus(status);
   HANDLE thread = CreateThread(nullptr, 0, LibraryWorkerProc, job, 0, nullptr);
@@ -1056,7 +1056,7 @@ static void StartLibraryJob(library_job *job, const std::wstring &status) {
     g_libBusy = false;
     EnableControls(true);
     SetLibraryEnabled(true);
-    SetLibStatus(L"Не удалось запустить операцию");
+    SetLibStatus(L"Failed to start the operation");
     return;
   }
   CloseHandle(thread);
@@ -1082,7 +1082,7 @@ static void LibraryCommand(int id) {
   switch (id) {
   case IDC_LIB_ADD: {
     std::wstring path;
-    if (!BrowseOpenFile(g_libWindow, L"Все файлы\0*.*\0", path)) {
+    if (!BrowseOpenFile(g_libWindow, L"All files\0*.*\0", path)) {
       return;
     }
     const std::wstring name = path.substr(path.find_last_of(L"\\/") + 1);
@@ -1099,13 +1099,13 @@ static void LibraryCommand(int id) {
     job->ecc = ComboValue(g_eccCombo, eccValues, 4, 0);
     job->compactMp4 = SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 1;
     job->audio = !CompactVideo() && SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    StartLibraryJob(job, L"Шифрование файла в видео…");
+    StartLibraryJob(job, L"Encrypting file into video…");
     break;
   }
   case IDC_LIB_RESTORE: {
     const long long row = SelectedLibraryRow();
     if (row < 0) {
-      SetLibStatus(L"Выберите видео в списке");
+      SetLibStatus(L"Select a video from the list");
       return;
     }
     library_job *job = new library_job();
@@ -1113,17 +1113,17 @@ static void LibraryCommand(int id) {
     job->file = g_library.entries()[static_cast<size_t>(row)].file;
     job->output = ToAnsi(g_exeDir + L"\\files");
     CreateDirectoryW((g_exeDir + L"\\files").c_str(), nullptr);
-    StartLibraryJob(job, L"Восстановление файла…");
+    StartLibraryJob(job, L"Restoring file…");
     break;
   }
   case IDC_LIB_UPLOAD: {
     const long long row = SelectedLibraryRow();
     if (row < 0) {
-      SetLibStatus(L"Выберите видео в списке");
+      SetLibStatus(L"Select a video from the list");
       return;
     }
     if (!yt::youtube::hasCookies(LibraryCookiePath())) {
-      SetLibStatus(L"Нужен cookies.txt: нажмите «cookies.txt…»");
+      SetLibStatus(L"cookies.txt required: click \"cookies.txt…\"");
       return;
     }
     library_job *job = new library_job();
@@ -1132,7 +1132,7 @@ static void LibraryCommand(int id) {
     job->file = entry.file;
     job->title = entry.title.empty() ? entry.name : entry.title;
     job->cookies = LibraryCookiePath();
-    StartLibraryJob(job, L"Загрузка на YouTube…");
+    StartLibraryJob(job, L"Uploading to YouTube…");
     break;
   }
   case IDC_LIB_STREAM: {
@@ -1141,30 +1141,30 @@ static void LibraryCommand(int id) {
     if (row >= 0)
       initial = ToWide(g_library.entries()[static_cast<size_t>(row)].videoId, CP_ACP);
     if (initial.empty()) initial = ReadClipboardText(g_libWindow);
-    if (!PromptText(g_main, L"Восстановить без сохранения видео",
-                    L"Ссылка YouTube или ID видео:", link, initial)) return;
+    if (!PromptText(g_main, L"Restore without saving the video",
+                    L"YouTube link or video ID:", link, initial)) return;
     auto *job = new library_job();
     job->kind = 5;
     job->file = ToAnsi(link);
     job->cookies = LibraryCookiePath();
     job->output = ToAnsi(g_exeDir + L"\\files");
-    StartLibraryJob(job, L"Подключение к YouTube…");
+    StartLibraryJob(job, L"Connecting to YouTube…");
     break;
   }
   case IDC_LIB_DOWNLOAD: {
     if (yt::youtube::ytDlpPath().empty()) {
-      SetLibStatus(L"Не найден yt-dlp.exe: положите его рядом с программой");
+      SetLibStatus(L"yt-dlp.exe not found: put it next to the program");
       return;
     }
     if (!yt::youtube::hasCookies(LibraryCookiePath())) {
-      SetLibStatus(L"Нужен cookies.txt: нажмите «cookies.txt…» (YouTube требует вход)");
+      SetLibStatus(L"cookies.txt required: click \"cookies.txt…\" (YouTube requires a sign-in)");
       return;
     }
     std::wstring url;
-    if (!PromptText(g_main, L"Скачать с YouTube",
-                    L"Ссылка на видео или его id:", url,
+    if (!PromptText(g_main, L"Download from YouTube",
+                    L"Video link or its ID:", url,
                     ReadClipboardText(g_libWindow))) {
-      SetLibStatus(L"Скачивание отменено");
+      SetLibStatus(L"Download cancelled");
       return;
     }
     std::wstring link = url;
@@ -1179,20 +1179,20 @@ static void LibraryCommand(int id) {
     job->output = ToAnsi(g_exeDir + L"\\videos\\youtube_" +
                          ToWide(id, CP_ACP) + L".mp4");
     job->cookies = LibraryCookiePath();
-    StartLibraryJob(job, L"Скачивание с YouTube…");
+    StartLibraryJob(job, L"Downloading from YouTube…");
     break;
   }
   case IDC_LIB_COOKIES: {
     std::wstring path;
-    if (!BrowseOpenFile(g_libWindow, L"cookies.txt\0*.txt\0Все файлы\0*.*\0",
+    if (!BrowseOpenFile(g_libWindow, L"cookies.txt\0*.txt\0All files\0*.*\0",
                         path)) {
       return;
     }
     if (!CopyFileW(path.c_str(), (g_exeDir + L"\\cookies.txt").c_str(), FALSE)) {
-      SetLibStatus(L"Не удалось скопировать cookies.txt");
+      SetLibStatus(L"Failed to copy cookies.txt");
       return;
     }
-    SetLibStatus(L"cookies.txt сохранён рядом с программой");
+    SetLibStatus(L"cookies.txt saved next to the program");
     break;
   }
   case IDC_LIB_OPENFOLDER:
@@ -1220,13 +1220,13 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
       }
       return control;
     };
-    button(L"Добавить…", 8, 94, IDC_LIB_ADD);
-    button(L"Восстановить", 106, 112, IDC_LIB_RESTORE);
-    button(L"На YouTube", 222, 102, IDC_LIB_UPLOAD);
-    button(L"Файл из YouTube", 328, 140, IDC_LIB_STREAM);
-    button(L"Скачать видео", 472, 124, IDC_LIB_DOWNLOAD);
+    button(L"Add…", 8, 94, IDC_LIB_ADD);
+    button(L"Restore", 106, 112, IDC_LIB_RESTORE);
+    button(L"To YouTube", 222, 102, IDC_LIB_UPLOAD);
+    button(L"File from YouTube", 328, 140, IDC_LIB_STREAM);
+    button(L"Download video", 472, 124, IDC_LIB_DOWNLOAD);
     button(L"cookies.txt…", 602, 110, IDC_LIB_COOKIES);
-    button(L"Открыть папку", 718, 120, IDC_LIB_OPENFOLDER);
+    button(L"Open folder", 718, 120, IDC_LIB_OPENFOLDER);
 
     g_libList = CreateWindowExW(
         WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -1288,7 +1288,7 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
     const bool succeeded = wParam != 0;
     DrainLog();
     SendMessageW(g_progress, PBM_SETPOS, succeeded ? 100 : 0, 0);
-    SetStatus(succeeded ? L"Готово" : L"Ошибка — см. консоль");
+    SetStatus(succeeded ? L"Done" : L"Error — see console");
     if (text != nullptr) {
       SetLibStatus(*text);
       delete text;
@@ -1338,45 +1338,45 @@ static void BuildUi() {
       0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
   g_mono = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
       0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
-  Heading(L"Конвертер", 16, 10, 300);
-  Heading(L"Консоль", 662, 10, 120);
-  g_libraryTitle = Heading(L"Библиотека и YouTube", 16, 320, 400);
+  Heading(L"Converter", 16, 10, 300);
+  Heading(L"Console", 662, 10, 120);
+  g_libraryTitle = Heading(L"Library and YouTube", 16, 320, 400);
   // Mode
-  g_modeEnc = MakeControl(L"BUTTON", L"Файл → видео",
+  g_modeEnc = MakeControl(L"BUTTON", L"File → video",
                           WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 16, 40,
                           150, 20, IDC_MODE_ENC);
-  g_modeDec = MakeControl(L"BUTTON", L"Видео → файл",
+  g_modeDec = MakeControl(L"BUTTON", L"Video → file",
                           WS_TABSTOP | BS_AUTORADIOBUTTON, 170, 40, 300, 20,
                           IDC_MODE_DEC);
 
   // Input file
-  MakeControl(L"STATIC", L"Входной файл:", SS_LEFT, 16, 72, 150, 20, -1);
+  MakeControl(L"STATIC", L"Input file:", SS_LEFT, 16, 72, 150, 20, -1);
   g_input = MakeControl(L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
                         170, 68, 360, 24, IDC_INPUT);
-  g_browseInput = MakeControl(L"BUTTON", L"Обзор…", WS_TABSTOP | BS_PUSHBUTTON,
+  g_browseInput = MakeControl(L"BUTTON", L"Browse…", WS_TABSTOP | BS_PUSHBUTTON,
                               540, 67, 100, 26, IDC_BROWSE_INPUT);
 
   // Output video
-  MakeControl(L"STATIC", L"Видео на выходе:", SS_LEFT, 16, 104, 150, 20, -1);
+  MakeControl(L"STATIC", L"Output video:", SS_LEFT, 16, 104, 150, 20, -1);
   g_video = MakeControl(L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
                         170, 100, 360, 24, IDC_VIDEO);
   g_browseVideo =
-      MakeControl(L"BUTTON", L"Обзор…", WS_TABSTOP | BS_PUSHBUTTON, 540, 99,
+      MakeControl(L"BUTTON", L"Browse…", WS_TABSTOP | BS_PUSHBUTTON, 540, 99,
                   100, 26, IDC_BROWSE_VIDEO);
 
   // Output folder (decryption)
-  MakeControl(L"STATIC", L"Папка результата:", SS_LEFT, 16, 136, 150, 20, -1);
+  MakeControl(L"STATIC", L"Output folder:", SS_LEFT, 16, 136, 150, 20, -1);
   g_outDir = MakeControl(L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
                          170, 132, 360, 24, IDC_OUTDIR);
   g_browseOutDir =
-      MakeControl(L"BUTTON", L"Обзор…", WS_TABSTOP | BS_PUSHBUTTON, 540, 131,
+      MakeControl(L"BUTTON", L"Browse…", WS_TABSTOP | BS_PUSHBUTTON, 540, 131,
                   100, 26, IDC_BROWSE_OUTDIR);
 
   // Video parameters
-  MakeControl(L"STATIC", L"Ширина:", SS_LEFT, 16, 168, 60, 20, -1);
+  MakeControl(L"STATIC", L"Width:", SS_LEFT, 16, 168, 60, 20, -1);
   g_width = MakeControl(L"EDIT", L"1920", WS_TABSTOP | WS_BORDER | ES_NUMBER,
                         80, 164, 70, 24, IDC_WIDTH);
-  MakeControl(L"STATIC", L"Высота:", SS_LEFT, 168, 168, 60, 20, -1);
+  MakeControl(L"STATIC", L"Height:", SS_LEFT, 168, 168, 60, 20, -1);
   g_height = MakeControl(L"EDIT", L"1080", WS_TABSTOP | WS_BORDER | ES_NUMBER,
                          232, 164, 70, 24, IDC_HEIGHT);
   MakeControl(L"STATIC", L"FPS:", SS_LEFT, 320, 168, 40, 20, -1);
@@ -1384,41 +1384,41 @@ static void BuildUi() {
                       164, 60, 24, IDC_FPS);
 
   // Error correction
-  MakeControl(L"STATIC", L"Коррекция ошибок:", SS_LEFT, 16, 200, 140, 20,
+  MakeControl(L"STATIC", L"Error correction:", SS_LEFT, 16, 200, 140, 20,
               -1);
   g_eccCombo = MakeControl(L"COMBOBOX", L"",
                            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
                            160, 196, 280, 200, IDC_ECC);
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(L"64 байта — усиленная защита"));
+               reinterpret_cast<LPARAM>(L"64 bytes — strong protection"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(L"32 байта — стандартная"));
+               reinterpret_cast<LPARAM>(L"32 bytes — standard"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(L"16 байт — экономичная"));
+               reinterpret_cast<LPARAM>(L"16 bytes — light"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(L"выключена"));
+               reinterpret_cast<LPARAM>(L"off"));
   SendMessageW(g_eccCombo, CB_SETCURSEL, 0, 0);
 
-  g_audioCheck = MakeControl(L"BUTTON", L"Данные в звуке",
+  g_audioCheck = MakeControl(L"BUTTON", L"Data in audio",
                              WS_TABSTOP | BS_AUTOCHECKBOX, 434, 166, 200, 22,
                              IDC_AUDIO);
   SendMessageW(g_audioCheck, BM_SETCHECK, BST_UNCHECKED, 0);
 
   g_compact = MakeControl(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST,
                           450, 196, 190, 160, IDC_COMPACT);
-  for (auto label : {L"MP4 • стандарт", L"MP4 • компактный", L"MOV • без потерь"})
+  for (auto label : {L"MP4 • standard", L"MP4 • compact", L"MOV • lossless"})
     SendMessageW(g_compact, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
   SendMessageW(g_compact, CB_SETCURSEL, 0, 0);
 
   // Start + status
-  g_start = MakeControl(L"BUTTON", L"Начать", WS_TABSTOP | BS_DEFPUSHBUTTON,
+  g_start = MakeControl(L"BUTTON", L"Start", WS_TABSTOP | BS_DEFPUSHBUTTON,
                         16, 234, 150, 30, IDC_START);
-  g_status = MakeControl(L"STATIC", L"Готово к работе", SS_LEFT, 182, 241, 315,
+  g_status = MakeControl(L"STATIC", L"Ready", SS_LEFT, 182, 241, 315,
                          20, IDC_STATUS);
-  g_cancel = MakeControl(L"BUTTON", L"Отменить поток", WS_TABSTOP, 500, 234, 140, 30, IDC_CANCEL);
+  g_cancel = MakeControl(L"BUTTON", L"Cancel stream", WS_TABSTOP, 500, 234, 140, 30, IDC_CANCEL);
   EnableWindow(g_cancel, FALSE);
-  g_clear = MakeControl(L"BUTTON", L"Очистить", WS_TABSTOP, 0, 0, 90, 26, IDC_CLEAR_LOG);
-  g_copy = MakeControl(L"BUTTON", L"Копировать", WS_TABSTOP, 0, 0, 102, 26, IDC_COPY_LOG);
+  g_clear = MakeControl(L"BUTTON", L"Clear", WS_TABSTOP, 0, 0, 90, 26, IDC_CLEAR_LOG);
+  g_copy = MakeControl(L"BUTTON", L"Copy", WS_TABSTOP, 0, 0, 102, 26, IDC_COPY_LOG);
 
   // Progress + log
   g_progress = MakeControl(PROGRESS_CLASSW, L"", WS_BORDER, 16, 276, 624, 18,
@@ -1439,7 +1439,7 @@ static void BuildUi() {
       WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 8, 360, 1000, 270,
       g_main, nullptr, g_inst, nullptr);
   Layout();
-  AppendLogW(L"yt-storage   /   Консоль операций\r\n");
+  AppendLogW(L"yt-storage   /   Operations console\r\n");
   logger::info("Library entries: " + std::to_string(g_library.entries().size()));
   logger::info(yt::youtube::ytDlpPath().empty() ? "yt-dlp missing" : "yt-dlp ready");
 }
@@ -1517,7 +1517,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
 
   HWND window = CreateWindowExW(
-      0, windowClass.lpszClassName, L"yt-storage — хранение файлов в видео",
+      0, windowClass.lpszClassName, L"yt-storage — store files in video",
       WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
       CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top, nullptr,
       nullptr, instance, nullptr);

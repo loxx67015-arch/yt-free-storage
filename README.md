@@ -1,31 +1,31 @@
 # YouTube Storage
 
-## Выбор видеоформата
+## Video format selection
 
-По умолчанию программа создаёт MP4 с H.264. Для меньшего MP4 выберите **MP4 • компактный** (`COMPACT_MP4=1` в CLI). Этот профиль использует QP 42 и независимые кадры. Перед массовой загрузкой проверяйте восстановление после перекодирования. Для минимального объёма выберите **MOV • без потерь** в конвертере перед выбором файла или добавлением в библиотеку. В CLI укажите имя с расширением `.mov` в `OUTPUT_FILE`. Режим требует FFmpeg с кодеком PNG, ширины кадра, кратной 8, и отключённого хранения данных в звуке (`AUDIO=0`).
+The program creates MP4 with H.264 by default. For a smaller MP4, select **MP4 • compact** (`COMPACT_MP4=1` in the CLI). This profile uses QP 42 and independent frames. Before a large upload, test that the file restores after re-encoding. For the smallest size, select **MOV • lossless** in the converter before you choose a file or add it to the library. In the CLI, use a name with the `.mov` extension in `OUTPUT_FILE`. This mode needs FFmpeg with the PNG codec, a frame width that is a multiple of 8, and audio data storage turned off (`AUDIO=0`).
 
-MOV хранит 8 пикселей в одном байте без потерь. При ECC 64 большой файл займёт примерно в 1,35 раза больше исходного размера. У маленьких файлов заметна стоимость заполнения последнего кадра. В тесте YouTube принял MOV размером 21,67 МиБ. Из потока H.264 1080p (54,86 МиБ) восстановились все 16 МиБ исходных данных с совпадением SHA-256. В AV1 1080p (18,67 МиБ) повредился заголовок. Результат зависит от перекодирования конкретного ролика. Сначала проверьте короткую запись после загрузки и обработки на YouTube. Сохраните оригинал.
+MOV stores 8 pixels in one byte without loss. With ECC 64, a large file will be about 1.35 times the original size. For small files, the cost of filling the last frame is visible. In a test, YouTube accepted a 21.67 MiB MOV file. From an H.264 1080p stream (54.86 MiB), all 16 MiB of the source data restored with a matching SHA-256. In AV1 1080p (18.67 MiB), the header was damaged. The result depends on how YouTube re-encodes the video. First test a short recording after upload and processing on YouTube. Keep the original.
 
-## Потоковое восстановление в Windows
+## Streaming restore on Windows
 
-В библиотеке нажмите **Файл из YouTube** и укажите ссылку или ID. Если у выбранной записи есть ID, программа подставит его сама. Результат появится в папке `files` рядом с GUI после проверки CRC32. Если файл с таким именем уже есть, переместите его перед повторной попыткой.
+In the library, click **File from YouTube** and enter a link or ID. If the selected entry has an ID, the program fills it in itself. The result appears in the `files` folder next to the GUI after the CRC32 check. If a file with that name already exists, move it before you try again.
 
-Нужны актуальный `yt-dlp.exe` рядом с программой или в PATH и OpenCV с FFmpeg. Для данных в звуке нужен также `ffmpeg.exe`. GUI использует `cookies.txt` рядом с программой, если он есть. Храните его в секрете.
+You need a current `yt-dlp.exe` next to the program or in PATH, and OpenCV with FFmpeg. For data in audio, you also need `ffmpeg.exe`. The GUI uses `cookies.txt` next to the program, if it exists. Keep it secret.
 
-Пример для PowerShell из корня проекта
+PowerShell example from the project root
 
 ```powershell
 $env:MODE = "2"
-$env:INPUT_FILE = Read-Host "Ссылка YouTube или ID"
+$env:INPUT_FILE = Read-Host "YouTube link or ID"
 $env:OUTPUT_DIR = "$PWD\files"
 .\build-win\Release\yt-storage.exe
 ```
 
-В CLI переменная `COOKIES` задаёт необязательный путь к файлу cookies. Режим 2 получает прямые HTTPS-ссылки и читает кадры по мере поступления. Трафик для всех нужных кадров всё равно потребуется. Если часть файла хранится в звуке, FFmpeg отдельно извлекает временный WAV после чтения кадров. В новых записях данные в звуке по умолчанию отключены. Для включения отметьте «Данные в звуке» или задайте `AUDIO=1`.
+In the CLI, the `COOKIES` variable sets an optional path to a cookies file. Mode 2 gets direct HTTPS links and reads frames as they arrive. You still need traffic for all required frames. If part of the file is stored in audio, FFmpeg extracts a temporary WAV separately after the frames are read. In new recordings, data in audio is off by default. To turn it on, check "Data in audio" or set `AUDIO=1`.
 
-По умолчанию на 191 байт данных приходится 64 байта коррекции. Это позволяет исправить до 32 повреждённых байтов в каждом блоке. При ошибке потокового восстановления ищите файл `.partial` в папке результата. Он не прошёл проверку или записан не полностью. При отмене временные данные удаляются.
+By default, 191 data bytes have 64 correction bytes. This can repair up to 32 damaged bytes in each block. If a streaming restore fails, look for a `.partial` file in the output folder. It failed the check or was not written fully. On cancel, temporary data is deleted.
 
-Для старого формата 0.1 используйте **Скачать видео** и локальное восстановление. Перекодирование на YouTube может необратимо повредить данные. Сохраняйте резервную копию и проверяйте восстановление после загрузки.
+For the old 0.1 format, use **Download video** and local restore. Re-encoding on YouTube can damage data irreversibly. Keep a backup and test the restore after upload.
 
 ## Description
 
@@ -128,7 +128,7 @@ Download the prebuilt OpenCV Windows package ([opencv-4.10.0-windows.exe](https:
 build-windows.bat
 ```
 
-The build produces `build-win\Release\yt-storage-gui.exe` (GUI) and `build-win\Release\yt-storage.exe` (command line), with the OpenCV DLLs copied next to them. In the GUI choose the mode, the input file, the output video (or the folder the restored file goes to) and press **Начать**; progress and log output are shown in the window.
+The build produces `build-win\Release\yt-storage-gui.exe` (GUI) and `build-win\Release\yt-storage.exe` (command line), with the OpenCV DLLs copied next to them. In the GUI choose the mode, the input file, the output video (or the folder the restored file goes to) and press **Start**; progress and log output are shown in the window.
 
 ## Docker
 
