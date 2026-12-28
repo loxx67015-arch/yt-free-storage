@@ -2,7 +2,16 @@
 
 #include <algorithm>
 #include <cstring>
-#include <random>
+#include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <fstream>
+#endif
 #include <vector>
 
 namespace {
@@ -249,14 +258,14 @@ yt::crypto::verifier(const std::array<unsigned char, KEY_BYTES> &key) {
 }
 
 void yt::crypto::randomBytes(unsigned char *out, size_t size) {
-  std::random_device device;
-  std::seed_seq seed{device(), device(), device(), device(),
-                     static_cast<unsigned int>(
-                         reinterpret_cast<uintptr_t>(out))};
-  std::mt19937_64 generator(seed);
-  for (size_t i = 0; i < size; i++) {
-    out[i] = static_cast<unsigned char>(generator() & 0xFF);
-  }
+#ifdef _WIN32
+  if (size > UINT32_MAX || BCryptGenRandom(nullptr, out, static_cast<ULONG>(size),
+                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+#else
+  if (!std::ifstream("/dev/urandom", std::ios::binary).read(
+          reinterpret_cast<char *>(out), size))
+#endif
+    throw std::runtime_error("System random generator failed");
 }
 
 yt::crypto::Cipher::Cipher(const std::array<unsigned char, KEY_BYTES> &key,
@@ -270,6 +279,9 @@ void yt::crypto::Cipher::apply(uint64_t offset, unsigned char *data,
   if (!ready_ || size == 0) {
     return;
   }
+  constexpr uint64_t limit = uint64_t{1} << 38;
+  if (offset > limit || size > limit - offset)
+    throw std::length_error("Encrypted payload exceeds 256 GiB");
   uint32_t state[16];
   state[0] = 0x61707865u;
   state[1] = 0x3320646eu;

@@ -12,6 +12,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winhttp.h>
+#include <deque>
+#include <future>
+#include <memory>
+#include <logger/log.h>
 #endif
 
 namespace {
@@ -128,17 +133,19 @@ bool yt::ffmpeg::available() {
   return found;
 }
 
-bool yt::ffmpeg::mux(const std::string &video, const std::string &wav) {
+bool yt::ffmpeg::mux(const std::string &video, const std::string &wav, bool backup) {
   const std::string temporary = video + ".mux-tmp.mp4";
 
   std::error_code error;
   std::filesystem::remove(temporary, error);
 
-  const bool succeeded =
-      run(executable(), {"-y",     "-loglevel", "error",     "-i",   video,
-                         "-i",     wav,        "-map",      "0:v:0", "-map",
-                         "1:a:0",  "-c:v",      "copy",      "-c:a", "aac",
-                         "-b:a",   "192k",      "-shortest", temporary});
+  std::vector<std::string> args{"-y", "-loglevel", "error", "-i", video,
+      "-i", wav, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+      "-c:a", "aac", "-b:a", "192k"};
+  // A short backup must never truncate the picture.
+  if (!backup) args.push_back("-shortest");
+  args.insert(args.end(), {"-movflags", "+faststart", temporary});
+  const bool succeeded = run(executable(), args);
   if (!succeeded || !std::filesystem::exists(temporary, error)) {
     std::filesystem::remove(temporary, error);
     return false;
@@ -154,15 +161,17 @@ bool yt::ffmpeg::mux(const std::string &video, const std::string &wav) {
   return true;
 }
 
-bool yt::ffmpeg::extractAudio(const std::string &video,
-                              const std::string &wav) {
+bool yt::ffmpeg::extractAudio(const std::string &video, const std::string &wav, bool prefixOnly) {
   std::error_code error;
   std::filesystem::remove(wav, error);
 
-  const bool succeeded =
-      run(executable(), {"-y", "-loglevel", "error", "-i", video, "-vn",
-                         "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le",
-                         wav});
+  std::vector<std::string> args{"-y", "-loglevel", "error"};
+  if (prefixOnly && video.rfind("https://", 0) == 0)
+    args.insert(args.end(), {"-rw_timeout", "20000000"});
+  args.insert(args.end(), {"-i", video, "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le"});
+  if (prefixOnly) args.insert(args.end(), {"-t", "3"});
+  args.push_back(wav);
+  const bool succeeded = run(executable(), args);
   if (!succeeded) {
     return false;
   }
@@ -182,16 +191,133 @@ bool yt::ffmpeg::Pipe::isOpen() const {
 
 #ifdef _WIN32
 
+namespace {
+// A single WinHTTP session shares connection pooling across range requests.
+// The signed URL never leaves the process or appears in diagnostics.
+using InternetHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+struct RangeSource {
+  InternetHandle session{nullptr, WinHttpCloseHandle};
+  InternetHandle connection{nullptr, WinHttpCloseHandle};
+  std::wstring path;
+
+  bool open(const std::wstring &url, DWORD count) {
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = DWORD(-1);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.dwUrlPathLength) return false;
+    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    path.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    session.reset(WinHttpOpen(L"Mozilla/5.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) return false;
+    WinHttpSetTimeouts(session.get(), 8000, 10000, 15000, 20000);
+    WinHttpSetOption(session.get(), WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &count, sizeof(count));
+    connection.reset(WinHttpConnect(session.get(), host.c_str(), parts.nPort, 0));
+    return connection != nullptr;
+  }
+
+  using Bytes = std::vector<unsigned char>;
+  Bytes read(uint64_t start, uint64_t end, uint64_t &total,
+             const std::atomic<bool> &stop) const {
+    InternetHandle req(WinHttpOpenRequest(connection.get(), L"GET", path.c_str(),
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        WINHTTP_FLAG_SECURE | WINHTTP_FLAG_ESCAPE_DISABLE), WinHttpCloseHandle);
+    const auto range = L"Range: bytes=" + std::to_wstring(start) + L"-" +
+                       std::to_wstring(end) + L"\r\nAccept-Encoding: identity\r\n";
+    if (!req || !WinHttpSendRequest(req.get(), range.c_str(), DWORD(-1), nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.get(), nullptr)) return {};
+    DWORD status = 0, len = sizeof(status);
+    if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        nullptr, &status, &len, nullptr) || status != 206) return {};
+    wchar_t text[128]{};
+    len = sizeof(text);
+    unsigned long long first, last, size;
+    if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_CONTENT_RANGE, nullptr, text, &len, nullptr) ||
+        std::swscanf(text, L"bytes %llu-%llu/%llu", &first, &last, &size) != 3 ||
+        first != start || size <= first || last != std::min<uint64_t>(end, size - 1) ||
+        (total && total != size)) return {};
+    Bytes data(static_cast<size_t>(last - first + 1));
+    size_t off = 0;
+    while (off < data.size()) {
+      DWORD got = 0;
+      if (stop || !WinHttpReadData(req.get(), data.data() + off,
+          static_cast<DWORD>(data.size() - off), &got) || !got) return {};
+      off += got;
+    }
+    total = size;
+    return data;
+  }
+};
+
+void feedRanges(HANDLE writer, const std::string &url, int count,
+                const std::atomic<bool> &stop) {
+  std::unique_ptr<void, decltype(&CloseHandle)> output(writer, CloseHandle);
+  try {
+    RangeSource source;
+    if (!source.open(toWide(url), count)) return;
+    uint64_t total = 0;
+    auto chunk = source.read(0, 262143, total, stop);
+    if (chunk.empty()) return;
+    logger::info("HTTP 206 confirmed, video bytes: " + std::to_string(total));
+    uint64_t next = chunk.size();
+    std::deque<std::future<RangeSource::Bytes>> pending;
+    while (!stop) {
+      // Only a bounded window can be in flight. Consume strictly in order.
+      while (pending.size() < static_cast<size_t>(count) && next < total) {
+        const auto start = next;
+        next += std::min<uint64_t>(total - next, 1 << 20);
+        pending.push_back(std::async(std::launch::async,
+            [&, start, end = next - 1, expected = total]() mutable {
+          for (int attempt = 0; attempt < 3 && !stop; ++attempt) {
+            auto bytes = source.read(start, end, expected, stop);
+            if (!bytes.empty()) return bytes;
+            if (!stop && attempt < 2) Sleep(250 * (attempt + 1));
+          }
+          if (!stop) {
+            logger::warning("Retrying video range at byte " + std::to_string(start) +
+                            " on a new connection");
+            RangeSource retry;
+            if (retry.open(toWide(url), 1))
+              return retry.read(start, end, expected, stop);
+          }
+          return RangeSource::Bytes{};
+        }));
+      }
+      size_t offset = 0;
+      while (offset < chunk.size()) {
+        DWORD sent = 0;
+        if (stop || !WriteFile(writer, chunk.data() + offset,
+              static_cast<DWORD>(chunk.size() - offset), &sent, nullptr) || !sent) return;
+        offset += sent;
+      }
+      if (pending.empty()) return;
+      chunk = pending.front().get();
+      pending.pop_front();
+      if (chunk.empty()) {
+        if (!stop) logger::warning("Could not retrieve a complete HTTP range");
+        return;
+      }
+    }
+  } catch (...) {
+    logger::warning("Parallel transfer stopped");
+  }
+}
+} // namespace
+
 yt::ffmpeg::Reader::~Reader() {
+  stop_ = true;
   if (pipe_) CloseHandle(pipe_);
   if (process_) {
     if (WaitForSingleObject(process_, 1500) == WAIT_TIMEOUT)
       TerminateProcess(process_, 1);
     CloseHandle(process_);
   }
+  if (feeder_.joinable()) feeder_.join();
 }
 
-bool yt::ffmpeg::Reader::start(const std::string &url) {
+bool yt::ffmpeg::Reader::start(const std::string &url, int rangeWorkers) {
   if (url.find_first_of("\"\r\n") != std::string::npos) return false;
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   HANDLE writer = nullptr;
@@ -204,22 +330,47 @@ bool yt::ffmpeg::Reader::start(const std::string &url) {
   si.dwFlags = STARTF_USESTDHANDLES;
   si.hStdInput = si.hStdError = silent;
   si.hStdOutput = writer;
+  HANDLE input = nullptr, feed = nullptr;
+  if (rangeWorkers > 0) {
+    if (!CreatePipe(&input, &feed, &sa, 1 << 20) ||
+        !SetHandleInformation(feed, HANDLE_FLAG_INHERIT, 0)) {
+      if (input) CloseHandle(input);
+      if (feed) CloseHandle(feed);
+      CloseHandle(writer);
+      if (silent != INVALID_HANDLE_VALUE) CloseHandle(silent);
+      return false;
+    }
+    si.hStdInput = input;
+  }
   PROCESS_INFORMATION pi{};
   // Minimize startup buffering. Never synthesize frames or drop duplicates.
   auto cmd = L"\"" + toWide(executable()) + L"\" -nostdin -loglevel error";
-  if (url.rfind("https://", 0) == 0)
+  if (!feed && url.rfind("https://", 0) == 0)
     cmd += L" -rw_timeout 120000000 -reconnect 1"
       L" -reconnect_on_network_error 1 -reconnect_on_http_error 429,5xx"
       L" -reconnect_delay_max 15 -probesize 65536 -analyzeduration 100000";
-  cmd += L" -threads 2 -i \"" + toWide(url) +
-      L"\" -map 0:v:0 -an -fps_mode passthrough -pix_fmt gray -c:v pgm -f image2pipe pipe:1";
+  if (feed) cmd += L" -probesize 65536 -analyzeduration 100000";
+  cmd += L" -threads 2 -i \"" + (feed ? std::wstring(L"pipe:0") : toWide(url)) +
+      L"\" -map 0:v:0 -an -fps_mode passthrough -pix_fmt yuv420p -f yuv4mpegpipe pipe:1";
   BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
                                 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
   CloseHandle(writer);
   if (silent != INVALID_HANDLE_VALUE) CloseHandle(silent);
-  if (!started) return false;
+  if (input) CloseHandle(input);
+  if (!started) {
+    if (feed) CloseHandle(feed);
+    return false;
+  }
   CloseHandle(pi.hThread);
   process_ = pi.hProcess;
+  if (feed) {
+    try {
+      feeder_ = std::thread(feedRanges, feed, url, std::min(8, rangeWorkers), std::cref(stop_));
+    } catch (...) {
+      CloseHandle(feed);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -238,7 +389,7 @@ bool yt::ffmpeg::Reader::exact(void *dst, size_t size) {
 bool yt::ffmpeg::Reader::line(std::string &text) {
   text.clear();
   char c;
-  while (text.size() < 64 && exact(&c, 1)) {
+  while (text.size() < 1024 && exact(&c, 1)) {
     if (c == '\n') return true;
     text += c;
   }
@@ -248,11 +399,15 @@ bool yt::ffmpeg::Reader::line(std::string &text) {
 bool yt::ffmpeg::Reader::read(std::vector<unsigned char> &pixels,
                               int &width, int &height) {
   std::string field;
-  if (!line(field) || field != "P5" || !line(field) ||
-      std::sscanf(field.c_str(), "%d %d", &width, &height) != 2 ||
-      width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
-      !line(field) || field != "255") return false;
-  pixels.resize(static_cast<size_t>(width) * height);
+  if (!width_) {
+    if (!line(field) || std::sscanf(field.c_str(), "YUV4MPEG2 W%d H%d", &width_, &height_) != 2 ||
+        width_ <= 0 || height_ <= 0 || width_ > 8192 || height_ > 8192 ||
+        (width_ & 1) || (height_ & 1)) return false;
+  }
+  if (!line(field) || field.compare(0, 5, "FRAME") != 0) return false;
+  width = width_;
+  height = height_;
+  pixels.resize(static_cast<size_t>(width) * height * 3 / 2);
   return exact(pixels.data(), pixels.size());
 }
 

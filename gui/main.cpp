@@ -60,7 +60,7 @@ enum {
   IDC_PROGRESS,
   IDC_LOG,
   IDC_STATUS,
-  IDC_CLEAR_LOG, IDC_COPY_LOG, IDC_CANCEL, IDC_COMPACT, IDC_PASSWORD
+  IDC_CLEAR_LOG, IDC_COPY_LOG, IDC_CANCEL, IDC_COMPACT, IDC_PASSWORD, IDC_PARALLEL
 };
 
 enum {
@@ -72,7 +72,9 @@ enum {
   IDC_LIB_DOWNLOAD,
   IDC_LIB_COOKIES,
   IDC_LIB_OPENFOLDER,
-  IDC_LIB_STATUS
+  IDC_LIB_CHANNEL,
+  IDC_LIB_STATUS,
+  IDC_LIB_REMOVE
 };
 
 static HINSTANCE g_inst = nullptr;
@@ -95,7 +97,18 @@ static HWND g_fps = nullptr;
 static HWND g_eccCombo = nullptr;
 static HWND g_audioCheck = nullptr;
 static HWND g_compact = nullptr;
+static HWND g_parallel = nullptr;
 static HWND g_passwordCheck = nullptr;
+
+static bool ColorVideo() {
+  const auto profile = SendMessageW(g_compact, CB_GETCURSEL, 0, 0);
+  return profile == 3 || profile == 4;
+}
+
+static bool CompactMp4() {
+  const auto profile = SendMessageW(g_compact, CB_GETCURSEL, 0, 0);
+  return profile == 1 || profile == 4;
+}
 
 static bool CompactVideo() {
   return SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 2;
@@ -175,16 +188,16 @@ static std::wstring ToWide(const std::string &text, UINT codePage) {
   return wide;
 }
 
-static std::string ToAnsi(const std::wstring &text) {
+static std::string ToAnsi(const std::wstring &text, UINT page = CP_ACP) {
   if (text.empty()) {
     return std::string();
   }
-  const int needed = WideCharToMultiByte(CP_ACP, 0, text.c_str(),
+  const int needed = WideCharToMultiByte(page, 0, text.c_str(),
                                          static_cast<int>(text.size()),
                                          nullptr, 0, nullptr, nullptr);
   std::string ansi(static_cast<size_t>(needed > 0 ? needed : 0), '\0');
   if (needed > 0) {
-    WideCharToMultiByte(CP_ACP, 0, text.c_str(),
+    WideCharToMultiByte(page, 0, text.c_str(),
                         static_cast<int>(text.size()), ansi.data(), needed,
                         nullptr, nullptr);
   }
@@ -346,7 +359,7 @@ static void EnableControls(bool enable) {
   HWND controls[] = {g_modeEnc,   g_modeDec,     g_input,  g_browseInput,
                      g_video,    g_browseVideo, g_outDir, g_browseOutDir,
                      g_width,    g_height,      g_fps,    g_eccCombo,
-                     g_audioCheck, g_compact, g_passwordCheck, g_start};
+                     g_audioCheck, g_compact, g_passwordCheck, g_parallel, g_start};
   for (HWND control : controls) {
     if (control != nullptr) {
       EnableWindow(control, state);
@@ -365,7 +378,6 @@ static void EnableControls(bool enable) {
     EnableWindow(g_fps, encrypt);
     EnableWindow(g_eccCombo, encrypt);
     EnableWindow(g_compact, encrypt);
-    EnableWindow(g_passwordCheck, encrypt);
     EnableWindow(g_audioCheck, encrypt && !CompactVideo());
   }
 }
@@ -383,14 +395,14 @@ static bool AskPassword(HWND owner, const wchar_t *caption,
 // Runs the password dialog on the window thread and waits for the answer.
 // Safe to call from a worker thread: SendMessage blocks until the window
 // thread has filled `reply`.
-static std::string AskPasswordFromWorker() {
+static std::string AskPasswordFromWorker(bool utf8) {
   if (!IsWindow(g_main)) {
     return std::string();
   }
   std::wstring reply;
   SendMessageW(g_main, WM_APP_PROMPT_PASSWORD, 0,
                reinterpret_cast<LPARAM>(&reply));
-  return ToAnsi(reply);
+  return utf8 ? ToAnsi(reply, CP_UTF8) : ToAnsi(TrimW(reply));
 }
 
 static int ComboValue(HWND combo, const int *values, int count,
@@ -462,10 +474,10 @@ static void StartJob() {
       SetStatus(L"Password is required for encryption");
       return;
     }
-    options->password = ToAnsi(password);
+    options->password = ToAnsi(password, CP_UTF8);
   }
   if (!encrypt) {
-    options->requestPassword = [] { return AskPasswordFromWorker(); };
+    options->requestPassword = [](bool utf8) { return AskPasswordFromWorker(utf8); };
   }
   options->progress = [](int percent) {
     if (percent % 5 == 0) logger::info("Progress: " + std::to_string(percent) + "%");
@@ -484,14 +496,15 @@ static void StartJob() {
       SetStatus(L"Check the extension and MOV mode");
       return;
     }
-    options->compactMp4 = SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 1;
+    options->color420 = ColorVideo();
+    options->compactMp4 = CompactMp4();
     options->outputFile = ToAnsi(videoPath);
     options->width = GetIntW(g_width, 1920);
     options->height = GetIntW(g_height, 1080);
     options->fps = GetIntW(g_fps, 30);
 
-    static const int eccValues[] = {64, 32, 16, 0};
-    options->eccParity = ComboValue(g_eccCombo, eccValues, 4, 0);
+    static const int eccValues[] = {64, 48, 32, 16, 0};
+    options->eccParity = ComboValue(g_eccCombo, eccValues, 5, 0);
     options->useAudio = !CompactVideo() &&
         SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (options->width < 16 || options->height < 16 || options->fps < 1) {
@@ -534,7 +547,8 @@ static void OnCommand(int id, int notification) {
       if (!current.empty())
         SetWindowTextW(g_video, current.replace_extension(VideoExtension()).c_str());
       EnableWindow(g_audioCheck, !CompactVideo());
-      SetStatus(CompactVideo() ? L"MOV • no audio, FFmpeg" : L"MP4 • H.264");
+      SetStatus(ColorVideo() ?
+                L"Color: ECC 64 recommended. Verify compact or ECC 48 after upload." : CompactVideo() ? L"MOV • no audio, FFmpeg" : L"MP4 • H.264");
     }
     break;
   case IDC_MODE_ENC:
@@ -816,11 +830,13 @@ static void LibraryRefresh() {
 
 static void SetLibraryEnabled(bool enabled) {
   HWND controls[] = {GetDlgItem(g_libWindow, IDC_LIB_ADD),
+                     GetDlgItem(g_libWindow, IDC_LIB_REMOVE),
                      GetDlgItem(g_libWindow, IDC_LIB_RESTORE),
                      GetDlgItem(g_libWindow, IDC_LIB_UPLOAD),
                      GetDlgItem(g_libWindow, IDC_LIB_STREAM),
                      GetDlgItem(g_libWindow, IDC_LIB_DOWNLOAD),
                      GetDlgItem(g_libWindow, IDC_LIB_COOKIES),
+                     GetDlgItem(g_libWindow, IDC_LIB_CHANNEL),
                      GetDlgItem(g_libWindow, IDC_LIB_OPENFOLDER)};
   for (HWND control : controls) {
     if (control != nullptr) {
@@ -835,7 +851,9 @@ static LRESULT CALLBACK PromptProc(HWND window, UINT message, WPARAM wParam,
   case WM_COMMAND:
     if (LOWORD(wParam) == 1) {
       // Read the value before the edit control is destroyed with the window.
-      g_promptValue = TrimW(GetTextW(g_promptEdit));
+      g_promptValue = GetTextW(g_promptEdit);
+      if (!(GetWindowLongPtrW(g_promptEdit, GWL_STYLE) & ES_PASSWORD))
+        g_promptValue = TrimW(g_promptValue);
       g_promptAccepted = true;
       DestroyWindow(window);
     } else if (LOWORD(wParam) == 2) {
@@ -937,6 +955,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
   }
   if (g_promptAccepted) {
     out = g_promptValue;
+    g_promptValue.clear();
   }
   EnableWindow(owner, TRUE);
   SetActiveWindow(owner);
@@ -944,6 +963,7 @@ static bool PromptText(HWND owner, const wchar_t *caption,
 }
 
 struct library_job {
+  int connections = 1;
   int kind = 0; // 1 add, 2 restore, 3 upload, 4 download, 5 stream
   std::string file;
   std::string title;
@@ -956,6 +976,7 @@ struct library_job {
   int ecc = 64;
   bool audio = false;
   bool compactMp4 = false;
+  bool color420 = false;
   std::string password;
 };
 
@@ -965,7 +986,7 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
   std::wstring message;
   try {
     logger::info("Library job started. Destination: " + job->output);
-    if (job->kind == 3) logger::info("YouTube: uploading unlisted video");
+    if (job->kind == 3 || job->kind == 6) logger::info("Opening YouTube channel window");
     if (job->kind == 4) logger::info("yt-dlp: downloading video to library");
     if (job->kind == 1) {
       yt::options options;
@@ -977,6 +998,7 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       options.eccParity = job->ecc;
       options.useAudio = job->audio;
       options.compactMp4 = job->compactMp4;
+      options.color420 = job->color420;
       options.password = job->password;
       options.progress = [](int percent) {
         PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
@@ -1001,7 +1023,9 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       yt::options options;
       options.inputFile = job->file;
       options.outputDir = job->output;
-      options.requestPassword = [] { return AskPasswordFromWorker(); };
+      options.connections = job->connections;
+      options.stopOnSevereDamage = true;
+      options.requestPassword = [](bool utf8) { return AskPasswordFromWorker(utf8); };
       options.progress = [](int percent) {
         PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
         auto *text = new std::wstring(L"Restoring file: " +
@@ -1018,21 +1042,34 @@ static DWORD WINAPI LibraryWorkerProc(LPVOID parameter) {
       }
       ok = true;
       message = L"File restored to " + ToWide(options.outputFile, CP_ACP);
-    } else if (job->kind == 3) {
-      const auto result =
-          yt::youtube::upload(job->cookies, job->file, job->title, "UNLISTED");
-      if (result.ok) {
-        const long long index = g_library.indexOfFile(job->file);
+    } else if (job->kind == 3 || job->kind == 6) {
+      const auto action = yt::youtube::channelWindow(job->file, [](int percent) {
+        PostMessageW(g_main, WM_APP_PROGRESS, percent, 0);
+        logger::info("YouTube upload: " + std::to_string(percent) + "%");
+      });
+      if (action.rfind("UPLOADED ", 0) == 0 && job->kind == 3) {
+        const auto id = action.substr(9);
+        const auto index = g_library.indexOfFile(job->file);
+        message = L"Uploaded: https://youtu.be/" + ToWide(id, CP_UTF8);
         if (index >= 0) {
-          g_library.entries()[static_cast<size_t>(index)].videoId = result.videoId;
-          g_library.entries()[static_cast<size_t>(index)].status = "Uploaded";
-          g_library.save();
+          auto &entry = g_library.entries()[static_cast<size_t>(index)];
+          entry.videoId = id;
+          entry.status = "Uploaded";
+          if (!g_library.save()) message += L" (library index could not be saved)";
         }
-        ok = true;
-        message = L"Uploaded: youtu.be/" + ToWide(result.videoId, CP_ACP);
-      } else {
-        message = L"Upload failed: " + ToWide(result.error, CP_ACP);
-      }
+      } else if (action.rfind("RESTORE ", 0) == 0) {
+        yt::options options;
+        options.inputFile = action.substr(8);
+        options.outputDir = job->output;
+        options.connections = job->connections;
+        options.stopOnSevereDamage = true;
+        options.requestPassword = [](bool utf8) { return AskPasswordFromWorker(utf8); };
+        options.cancelled = [] { return g_cancelRequested.load(); };
+        options.progress = [](int percent) { PostMessageW(g_main, WM_APP_PROGRESS, percent, 0); };
+        yt::youtube::restore(job->cookies, options);
+        message = L"Restored " + ToWide(options.outputFile, CP_ACP);
+      } else message = L"Channel window closed";
+      ok = true;
     } else if (job->kind == 4) {
       std::string error;
       auto progress = [](int percent) {
@@ -1093,7 +1130,7 @@ static void StartLibraryJob(library_job *job, const std::wstring &status) {
   g_libBusy = true;
   g_started = GetTickCount64();
   g_cancelRequested = false;
-  EnableWindow(g_cancel, job->kind == 5);
+  EnableWindow(g_cancel, job->kind == 5 || job->kind == 6);
   SetTimer(g_main, 1, 1000, nullptr);
   EnableControls(false);
   SendMessageW(g_progress, PBM_SETPOS, 0, 0);
@@ -1132,6 +1169,30 @@ static void LibraryCommand(int id) {
     return;
   }
   switch (id) {
+  case IDC_LIB_REMOVE: {
+    const auto row = SelectedLibraryRow();
+    if (row < 0 || static_cast<size_t>(row) >= g_library.entries().size()) {
+      SetLibStatus(L"Select a library entry to remove");
+      return;
+    }
+    const auto &entry = g_library.entries()[static_cast<size_t>(row)];
+    const auto prompt = L"Remove this entry from the library?\n\n" +
+        ToWide(entry.name, CP_ACP) + L"\n" + ToWide(entry.file, CP_ACP) +
+        L"\n\nLocal files and YouTube videos will be kept.";
+    if (MessageBoxW(g_libWindow, prompt.c_str(), L"Remove from library",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    auto updated = g_library;
+    updated.remove(static_cast<size_t>(row));
+    if (!updated.save()) {
+      SetLibStatus(L"Could not save library.tsv. Entry kept.");
+      return;
+    }
+    g_library = std::move(updated);
+    LibraryRefresh();
+    SetLibStatus(L"Entry removed from library. Files kept.");
+    SetFocus(g_libList);
+    return;
+  }
   case IDC_LIB_ADD: {
     std::wstring path;
     if (!BrowseOpenFile(g_libWindow, L"All files\0*.*\0", path)) {
@@ -1147,9 +1208,10 @@ static void LibraryCommand(int id) {
     job->width = GetIntW(g_width, 1920);
     job->height = GetIntW(g_height, 1080);
     job->fps = GetIntW(g_fps, 30);
-    static const int eccValues[] = {64, 32, 16, 0};
-    job->ecc = ComboValue(g_eccCombo, eccValues, 4, 0);
-    job->compactMp4 = SendMessageW(g_compact, CB_GETCURSEL, 0, 0) == 1;
+    static const int eccValues[] = {64, 48, 32, 16, 0};
+    job->ecc = ComboValue(g_eccCombo, eccValues, 5, 0);
+    job->color420 = ColorVideo();
+    job->compactMp4 = CompactMp4();
     job->audio = !CompactVideo() && SendMessageW(g_audioCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (SendMessageW(g_passwordCheck, BM_GETCHECK, 0, 0) == BST_CHECKED) {
       std::wstring password;
@@ -1159,7 +1221,7 @@ static void LibraryCommand(int id) {
         SetLibStatus(L"Password is required for encryption");
         break;
       }
-      job->password = ToAnsi(password);
+      job->password = ToAnsi(password, CP_UTF8);
     }
     StartLibraryJob(job, L"Encrypting file into video…");
     break;
@@ -1184,17 +1246,19 @@ static void LibraryCommand(int id) {
       SetLibStatus(L"Select a video from the list");
       return;
     }
-    if (!yt::youtube::hasCookies(LibraryCookiePath())) {
-      SetLibStatus(L"cookies.txt required: click \"cookies.txt…\"");
-      return;
-    }
-    library_job *job = new library_job();
+    auto *job = new library_job();
     job->kind = 3;
-    const auto &entry = g_library.entries()[static_cast<size_t>(row)];
-    job->file = entry.file;
-    job->title = entry.title.empty() ? entry.name : entry.title;
+    job->file = g_library.entries()[static_cast<size_t>(row)].file;
+    StartLibraryJob(job, L"Choose channel and upload settings…");
+    break;
+  }
+  case IDC_LIB_CHANNEL: {
+    auto *job = new library_job();
+    job->kind = 6;
+    job->output = ToAnsi(g_exeDir + L"\\files");
     job->cookies = LibraryCookiePath();
-    StartLibraryJob(job, L"Uploading to YouTube…");
+    job->connections = SendMessageW(g_parallel, BM_GETCHECK, 0, 0) == BST_CHECKED ? 4 : 1;
+    StartLibraryJob(job, L"Browsing YouTube channel…");
     break;
   }
   case IDC_LIB_STREAM: {
@@ -1207,6 +1271,7 @@ static void LibraryCommand(int id) {
                     L"YouTube link or video ID:", link, initial)) return;
     auto *job = new library_job();
     job->kind = 5;
+    job->connections = SendMessageW(g_parallel, BM_GETCHECK, 0, 0) == BST_CHECKED ? 4 : 1;
     job->file = ToAnsi(link);
     job->cookies = LibraryCookiePath();
     job->output = ToAnsi(g_exeDir + L"\\files");
@@ -1282,13 +1347,15 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
       }
       return control;
     };
-    button(L"Add…", 8, 94, IDC_LIB_ADD);
-    button(L"Restore", 106, 112, IDC_LIB_RESTORE);
-    button(L"To YouTube", 222, 102, IDC_LIB_UPLOAD);
-    button(L"File from YouTube", 328, 140, IDC_LIB_STREAM);
-    button(L"Download video", 472, 124, IDC_LIB_DOWNLOAD);
-    button(L"cookies.txt…", 602, 110, IDC_LIB_COOKIES);
-    button(L"Open folder", 718, 120, IDC_LIB_OPENFOLDER);
+    button(L"Add…", 8, 72, IDC_LIB_ADD);
+    button(L"Remove", 84, 84, IDC_LIB_REMOVE);
+    button(L"Restore", 172, 84, IDC_LIB_RESTORE);
+    button(L"To YouTube", 260, 104, IDC_LIB_UPLOAD);
+    button(L"File from YouTube", 368, 138, IDC_LIB_STREAM);
+    button(L"Download video", 510, 124, IDC_LIB_DOWNLOAD);
+    button(L"cookies.txt…", 638, 108, IDC_LIB_COOKIES);
+    button(L"Open folder", 750, 108, IDC_LIB_OPENFOLDER);
+    button(L"My channel", 862, 112, IDC_LIB_CHANNEL);
 
     g_libList = CreateWindowExW(
         WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -1332,6 +1399,11 @@ static LRESULT CALLBACK LibraryWindowProc(HWND window, UINT message,
     break;
   case WM_NOTIFY: {
     const auto *header = reinterpret_cast<NMHDR *>(lParam);
+    if (header->idFrom == IDC_LIB_LIST && header->code == LVN_KEYDOWN &&
+        reinterpret_cast<const NMLVKEYDOWN *>(lParam)->wVKey == VK_DELETE) {
+      PostMessageW(window, WM_COMMAND, IDC_LIB_REMOVE, 0);
+      return 0;
+    }
     if (header->idFrom == IDC_LIB_LIST && header->code == NM_DBLCLK) {
       LibraryCommand(IDC_LIB_RESTORE);
     }
@@ -1408,8 +1480,10 @@ static void BuildUi() {
                           WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 16, 40,
                           150, 20, IDC_MODE_ENC);
   g_modeDec = MakeControl(L"BUTTON", L"Video → file",
-                          WS_TABSTOP | BS_AUTORADIOBUTTON, 170, 40, 250, 20,
+                          WS_TABSTOP | BS_AUTORADIOBUTTON, 170, 40, 140, 20,
                           IDC_MODE_DEC);
+  g_parallel = MakeControl(L"BUTTON", L"Parallel YT", WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX,
+                           310, 39, 124, 22, IDC_PARALLEL);
   g_passwordCheck = MakeControl(L"BUTTON", L"Require password",
                                 WS_TABSTOP | BS_AUTOCHECKBOX, 436, 39, 200, 22,
                                 IDC_PASSWORD);
@@ -1458,6 +1532,8 @@ static void BuildUi() {
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
                reinterpret_cast<LPARAM>(L"64 bytes — strong protection"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
+               reinterpret_cast<LPARAM>(L"48 bytes — balanced"));
+  SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
                reinterpret_cast<LPARAM>(L"32 bytes — standard"));
   SendMessageW(g_eccCombo, CB_ADDSTRING, 0,
                reinterpret_cast<LPARAM>(L"16 bytes — light"));
@@ -1465,14 +1541,14 @@ static void BuildUi() {
                reinterpret_cast<LPARAM>(L"off"));
   SendMessageW(g_eccCombo, CB_SETCURSEL, 0, 0);
 
-  g_audioCheck = MakeControl(L"BUTTON", L"Data in audio",
+  g_audioCheck = MakeControl(L"BUTTON", L"Audio header backup",
                              WS_TABSTOP | BS_AUTOCHECKBOX, 434, 166, 200, 22,
                              IDC_AUDIO);
-  SendMessageW(g_audioCheck, BM_SETCHECK, BST_UNCHECKED, 0);
+  SendMessageW(g_audioCheck, BM_SETCHECK, BST_CHECKED, 0);
 
   g_compact = MakeControl(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST,
                           450, 196, 190, 160, IDC_COMPACT);
-  for (auto label : {L"MP4 • standard", L"MP4 • compact", L"MOV • lossless"})
+  for (auto label : {L"MP4 • standard", L"MP4 • compact", L"MOV • lossless", L"MP4 • color +50%", L"MP4 • color compact"})
     SendMessageW(g_compact, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
   SendMessageW(g_compact, CB_SETCURSEL, 0, 0);
 

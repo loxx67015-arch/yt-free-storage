@@ -71,7 +71,7 @@ void yt::format::Header::serialise(unsigned char *out) const {
   out[8] = static_cast<unsigned char>(version);
   out[9] = static_cast<unsigned char>(bitsPerPixel);
   out[10] = static_cast<unsigned char>(eccParity);
-  out[11] = 0;
+  out[11] = version == 7 ? (color420 ? 0xA1 : 0xA0) : (version == 6 ? 1 : 0);
   putU64(out + 12, dataBytes);
   putU64(out + 20, codewords);
   putU32(out + 28, checksum);
@@ -89,14 +89,22 @@ void yt::format::Header::serialise(unsigned char *out) const {
   }
   if (version >= 5) {
     out[144] = encrypted ? 1 : 0;
+    out[145] = utf8Password ? 1 : 0;
     std::memcpy(out + 148, salt, sizeof(salt));
     std::memcpy(out + 164, nonce, sizeof(nonce));
     std::memcpy(out + 176, keyCheck, sizeof(keyCheck));
   }
+  if (version == 7) {
+    // v7 never moves payload into audio. Reuse the old two counters.
+    putU32(out + 128, width);
+    putU32(out + 132, height);
+    putU32(out + 136, 0);
+    putU32(out + 140, crc32(out, 140, crc32(out + 144, 48)));
+  }
 }
 
 bool yt::format::Header::parse(const unsigned char *in, size_t size) {
-  if (std::memcmp(in, MAGIC, 8) != 0) {
+  if (!in || size < 9 || std::memcmp(in, MAGIC, 8) != 0) {
     return false;
   }
 
@@ -108,7 +116,18 @@ bool yt::format::Header::parse(const unsigned char *in, size_t size) {
     return false;
   }
 
+  if (version != 7 && (in[11] & 0xFE) == 0xA0) return false;
+  color420 = version == 6;
+  if (version == 7) {
+    if ((in[11] & 0xFE) != 0xA0 ||
+        getU32(in + 140) != crc32(in, 140, crc32(in + 144, 48))) return false;
+    color420 = in[11] == 0xA1;
+    width = getU32(in + 128);
+    height = getU32(in + 132);
+    if (!width || !height || (color420 && in[9] != 1)) return false;
+  }
   bitsPerPixel = in[9];
+  if (version == 6 && (bitsPerPixel != 1 || in[11] != 1)) return false;
   if (bitsPerPixel < 1 || bitsPerPixel > 4) {
     return false;
   }
@@ -132,7 +151,7 @@ bool yt::format::Header::parse(const unsigned char *in, size_t size) {
 
   audioBytes = 0;
   audioCodewords = 0;
-  if (version >= 3) {
+  if (version >= 3 && version < 7) {
     audioBytes = getU64(in + 128);
     audioCodewords = getU64(in + 136);
   }
@@ -145,6 +164,7 @@ bool yt::format::Header::parse(const unsigned char *in, size_t size) {
       return false;
     }
     encrypted = in[144] == 1;
+    utf8Password = in[145] == 1;
     std::memcpy(salt, in + 148, sizeof(salt));
     std::memcpy(nonce, in + 164, sizeof(nonce));
     std::memcpy(keyCheck, in + 176, sizeof(keyCheck));

@@ -37,9 +37,9 @@ namespace {
 class FramePipeline {
 public:
   FramePipeline(const std::string &path, int fourcc, int fps, int width,
-                int height, int quality, bool packed, bool compact)
+                int height, int quality, bool packed, bool compact, bool color)
       : path_(path), fourcc_(fourcc), fps_(fps), width_(width), height_(height),
-        quality_(quality), packed_(packed), compact_(compact) {
+        quality_(quality), packed_(packed), compact_(compact), color_(color) {
     thread_ = std::thread(&FramePipeline::run, this);
     std::unique_lock<std::mutex> lock(mutex_);
     ready_.wait(lock, [this] { return opened_ || openFailed_; });
@@ -104,20 +104,26 @@ private:
           "-r", std::to_string(fps_), "-i", "-", "-an", "-c:v", "png",
           "-pix_fmt", "monob", "-compression_level", "0", "-f", "mov", path_});
     } else if (yt::ffmpeg::encoderAvailable()) {
-      usePipe = pipe.start(
-          {"-y",        "-loglevel", "error",    "-f",    "rawvideo",
-           "-pix_fmt",  "gray",     "-s",       std::to_string(width_) + "x" +
+      const bool dense = color_ && compact_;
+      std::vector<std::string> args = {"-y",        "-loglevel", "error",    "-f",    "rawvideo",
+           "-pix_fmt",  color_ ? "yuv420p" : "gray", "-s",       std::to_string(width_) + "x" +
                                                          std::to_string(height_),
            "-r",        std::to_string(fps_),       "-i",    "-",
-           "-an",       "-c:v",     "libx264",  "-preset", "ultrafast",
-           compact_ ? "-qp" : "-crf", compact_ ? "42" : "20",
-           "-g", compact_ ? "1" : "250", "-pix_fmt", "yuv420p", path_});
+           "-an",       "-c:v",     "libx264",  "-preset", dense ? "veryfast" : "ultrafast",
+           compact_ ? "-qp" : "-crf", dense ? "38" : (compact_ ? "42" : "20"),
+           "-g", compact_ ? "1" : "250", "-pix_fmt", "yuv420p"};
+      if (dense) {
+        args.insert(args.end(), {"-x264-params", "chroma-qp-offset=6:no-deblock=1",
+                                 "-movflags", "+faststart"});
+      }
+      args.push_back(path_);
+      usePipe = pipe.start(args);
     }
 
     bool opened = false;
     if (usePipe) {
       opened = true;
-    } else if (!packed_) {
+    } else if (!packed_ && !color_) {
       opened = writer.open(path_, fourcc_, fps_,
                            cv::Size(width_, height_), false);
       if (opened && quality_ > 0) {
@@ -152,6 +158,18 @@ private:
 
       try {
         if (usePipe) {
+          if (color_) {
+            cv::Mat planar(frame.size(), CV_8UC1);
+            yt::format::mapColor420(static_cast<size_t>(width_) * height_,
+                [&](size_t stream, size_t plane, size_t n) {
+              std::memcpy(planar.data + plane, frame.data + stream, n);
+            });
+            frame = planar;
+            // Keep binary extremes within legal video range to avoid clipping.
+            const size_t luma = static_cast<size_t>(width_) * height_;
+            for (size_t i = 0; i < luma; ++i) frame.data[i] = frame.data[i] < 128 ? 16 : 235;
+            for (size_t i = luma; i < frame.total(); ++i) frame.data[i] = frame.data[i] < 128 ? 16 : 240;
+          }
           if (!pipe.write(frame.data, frame.total())) {
             throw std::runtime_error("Could not encode a video frame");
           }
@@ -184,6 +202,7 @@ private:
   int quality_;
   bool packed_;
   bool compact_;
+  bool color_;
 
   std::thread thread_;
   std::mutex mutex_;
@@ -346,19 +365,36 @@ void yt::Encrypter::encode(yt::options options) {
     fail("FPS must be positive");
   }
 
+  std::error_code fileError;
+  if (std::filesystem::equivalent(options.inputFile, options.outputFile, fileError))
+    fail("Input and output must be different files");
   const auto extension = std::filesystem::path(options.outputFile).extension().string();
+  const bool color = options.color420;
   const bool packed = extension == ".mov" || extension == ".MOV";
+  if (color) {
+#ifndef _WIN32
+    fail("Color 4:2:0 requires the Windows FFmpeg reader");
+#endif
+    if (packed || options.bitsPerPixel != 1 ||
+        width % 8 || height % 4 ||
+        static_cast<uint64_t>(width) * height < 1536)
+      fail("Color 4:2:0 needs MP4, 1 bit per sample and dimensions aligned to 8x4");
+    logger::info("Experimental YUV 4:2:0: 1.5 bits per pixel, verify after upload");
+  }
   if (packed && (width % 8 != 0 || options.useAudio))
     fail("Compact MOV requires width divisible by 8 and audio data disabled");
   if (packed && !yt::ffmpeg::available())
     fail("Compact MOV requires FFmpeg");
   logger::info(packed ? "Compact MOV / 1-bit PNG" :
+               color && options.compactMp4 ? "Color compact / QP 38, chroma offset +6" :
                options.compactMp4 ? "Compact MP4 / QP 42" : "Standard MP4 / CRF 20");
 
   yt::format::Header header;
-  // One bit per pixel: black and white survive any codec, re-encode and
-  // scaling, and the video stays small enough for the payload it carries.
-  header.bitsPerPixel = 1;
+  if (options.bitsPerPixel != 1 && options.bitsPerPixel != 2)
+    fail("BITS_PER_PIXEL must be 1 or 2");
+  if (options.bitsPerPixel == 2 && (packed || options.compactMp4))
+    fail("Two-bit mode requires standard MP4");
+  header.bitsPerPixel = options.bitsPerPixel;
   header.eccParity = std::min(yt::format::MAX_ECC_PARITY,
                               std::max(0, this->options.eccParity)) &
                      ~1;
@@ -370,10 +406,16 @@ void yt::Encrypter::encode(yt::options options) {
   header.fileName = fileName.substr(0, yt::format::MAX_FILE_NAME);
 
   const bool locked = !this->options.password.empty();
-  header.version = locked ? 5 : 4;
+  bool backup = options.useAudio && !options.legacyAudio && yt::ffmpeg::available();
+  header.version = backup ? 7 : (color ? 6 : (locked ? 5 : 4));
+  header.color420 = color;
+  header.width = width;
+  header.height = height;
   yt::crypto::Cipher cipher;
   if (locked) {
+    if (header.dataBytes > (uint64_t{1} << 38)) fail("Encrypted payload exceeds 256 GiB");
     header.encrypted = true;
+    header.utf8Password = true;
     yt::crypto::randomBytes(header.salt, sizeof(header.salt));
     yt::crypto::randomBytes(header.nonce, sizeof(header.nonce));
     const auto key = yt::crypto::deriveKey(this->options.password, header.salt,
@@ -383,8 +425,8 @@ void yt::Encrypter::encode(yt::options options) {
     cipher = yt::crypto::Cipher(key, header.nonce);
     logger::info("Password protection enabled (ChaCha20, PBKDF2-SHA256)");
   }
-  const int headerBytes = yt::format::headerBytesFor(header.version);
-  const uint64_t headerPixels = static_cast<uint64_t>(headerBytes) * 8;
+  int headerBytes = yt::format::headerBytesFor(header.version);
+  uint64_t headerPixels = static_cast<uint64_t>(headerBytes) * 8;
 
   // First pass: checksum, so the header can carry it.
   {
@@ -410,8 +452,9 @@ void yt::Encrypter::encode(yt::options options) {
   const int dataPerCodeword = rs.dataLength();
   const uint64_t block = static_cast<uint64_t>(dataPerCodeword);
 
-  const uint64_t pixelsPerFrame =
-      static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+  // Reserve one byte per sample before converting to planar 4:2:0.
+  const int sampleRows = height + (color ? height / 2 : 0);
+  const uint64_t pixelsPerFrame = static_cast<uint64_t>(width) * sampleRows;
 
   const auto codewordsFor = [&](uint64_t bytes) {
     uint64_t count = bytes == 0 ? 0 : (bytes + block - 1) / block;
@@ -422,9 +465,16 @@ void yt::Encrypter::encode(yt::options options) {
   };
   const auto framesFor = [&](uint64_t codewords) {
     const uint64_t totalPixels =
-        headerPixels + codewords * yt::format::RS_N * 8;
+        headerPixels + codewords * yt::format::RS_N * (8 / header.bitsPerPixel);
     return (totalPixels + pixelsPerFrame - 1) / pixelsPerFrame;
   };
+  if (backup && framesFor(codewordsFor(header.dataBytes)) < 2ull * options.fps) {
+    logger::warning("Audio backup skipped: video is shorter than two seconds");
+    backup = false;
+    header.version = color ? 6 : (locked ? 5 : 4);
+    headerBytes = yt::format::headerBytesFor(header.version);
+    headerPixels = static_cast<uint64_t>(headerBytes) * 8;
+  }
   const auto audioSamplesFor = [&](uint64_t frames) {
     const uint64_t fps = static_cast<uint64_t>(std::max(1, this->options.fps));
     return static_cast<int>((frames * static_cast<uint64_t>(yt::audio::SAMPLE_RATE)) /
@@ -450,7 +500,7 @@ void yt::Encrypter::encode(yt::options options) {
     logger::warning("ffmpeg was not found, so the audio data track is "
                     "disabled (install it or set YT_FFMPEG)");
   }
-  if (useAudio && header.dataBytes > 0) {
+  if (useAudio && options.legacyAudio && header.dataBytes > 0) {
     for (int pass = 0; pass < 6; pass++) {
       const uint64_t videoBytes = header.dataBytes - audioBytes;
       const uint64_t frames = framesFor(codewordsFor(videoBytes));
@@ -478,7 +528,7 @@ void yt::Encrypter::encode(yt::options options) {
   header.codewords = codewordsFor(videoBytes);
 
   const uint64_t encodedBytes = header.codewords * yt::format::RS_N;
-  const uint64_t payloadPixels = encodedBytes * 8;
+  const uint64_t payloadPixels = encodedBytes * (8 / header.bitsPerPixel);
   const uint64_t totalPixels = headerPixels + payloadPixels;
   const uint64_t frames =
       (totalPixels + pixelsPerFrame - 1) / pixelsPerFrame;
@@ -498,9 +548,9 @@ void yt::Encrypter::encode(yt::options options) {
   FramePipeline pipeline(this->options.outputFile,
                          cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
                          this->options.fps, width, height,
-                         this->options.quality, packed, options.compactMp4);
+                         this->options.quality, packed, options.compactMp4, color);
 
-  FramePacker packer(pipeline, width, height, header.bitsPerPixel, packed);
+  FramePacker packer(pipeline, width, sampleRows, header.bitsPerPixel, packed);
 
   unsigned char rawHeader[yt::format::HEADER_BYTES_V5];
   header.serialise(rawHeader);
@@ -601,51 +651,60 @@ void yt::Encrypter::encode(yt::options options) {
   packer.finish();
   pipeline.finish();
 
-  if (header.audioCodewords > 0) {
-    std::ifstream tail(this->options.inputFile, std::ios::binary);
-    if (!tail.is_open()) {
-      fail("Could not open " + this->options.inputFile);
-    }
-    tail.seekg(static_cast<std::streamoff>(videoBytes));
-    std::vector<unsigned char> data(static_cast<size_t>(header.audioBytes), 0);
-    tail.read(reinterpret_cast<char *>(data.data()),
-              static_cast<std::streamsize>(data.size()));
-    if (static_cast<uint64_t>(tail.gcount()) != header.audioBytes) {
-      fail("Could not read " + this->options.inputFile);
-    }
-    cipher.apply(videoBytes, data.data(), data.size());
+  if (backup || header.audioCodewords > 0) {
+    std::vector<unsigned char> audioStream;
+    if (backup) {
+      std::vector<unsigned char> packet(yt::format::RS_N - 60, 0);
+      std::copy_n(rawHeader, headerBytes, packet.begin());
+      audioStream.resize(yt::format::RS_N);
+      yt::ReedSolomon(60).encode(packet.data(), audioStream.data());
+      logger::info("Audio header backup: 192 bytes, RS 60, all file bytes in video");
+    } else {
+      std::ifstream tail(this->options.inputFile, std::ios::binary);
+      if (!tail.is_open()) {
+        fail("Could not open " + this->options.inputFile);
+      }
+      tail.seekg(static_cast<std::streamoff>(videoBytes));
+      std::vector<unsigned char> data(static_cast<size_t>(header.audioBytes), 0);
+      tail.read(reinterpret_cast<char *>(data.data()),
+                static_cast<std::streamsize>(data.size()));
+      if (static_cast<uint64_t>(tail.gcount()) != header.audioBytes) {
+        fail("Could not read " + this->options.inputFile);
+      }
+      cipher.apply(videoBytes, data.data(), data.size());
 
-    std::vector<unsigned char> audioCodewords(
-        static_cast<size_t>(header.audioCodewords) * yt::format::RS_N);
-    std::vector<unsigned char> audioData(static_cast<size_t>(block));
-    for (uint64_t j = 0; j < header.audioCodewords; j++) {
-      std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(j * block),
-                  static_cast<size_t>(block), audioData.begin());
-      rs.encode(audioData.data(),
-                &audioCodewords[static_cast<size_t>(j) * yt::format::RS_N]);
-    }
+      std::vector<unsigned char> audioCodewords(
+          static_cast<size_t>(header.audioCodewords) * yt::format::RS_N);
+      std::vector<unsigned char> audioData(static_cast<size_t>(block));
+      for (uint64_t j = 0; j < header.audioCodewords; j++) {
+        std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(j * block),
+                    static_cast<size_t>(block), audioData.begin());
+        rs.encode(audioData.data(),
+                  &audioCodewords[static_cast<size_t>(j) * yt::format::RS_N]);
+      }
 
-    // Interleave the audio codewords across the whole track: stream byte k
-    // comes from codeword k % N. A burst near the start (the AAC encoder's
-    // priming at low bitrates) then lands on every codeword once instead of
-    // destroying the first one.
-    const size_t audioCodewordCount =
-        static_cast<size_t>(header.audioCodewords);
-    std::vector<unsigned char> audioStream(audioCodewords.size());
-    for (size_t k = 0; k < audioStream.size(); k++) {
-      audioStream[k] =
-          audioCodewords[(k % audioCodewordCount) * yt::format::RS_N +
-                         (k / audioCodewordCount)];
-    }
+      // Interleave the audio codewords across the whole track: stream byte k
+      // comes from codeword k % N. A burst near the start (the AAC encoder's
+      // priming at low bitrates) then lands on every codeword once instead of
+      // destroying the first one.
+      const size_t audioCodewordCount =
+          static_cast<size_t>(header.audioCodewords);
+      audioStream.resize(audioCodewords.size());
+      for (size_t k = 0; k < audioStream.size(); k++) {
+        audioStream[k] =
+            audioCodewords[(k % audioCodewordCount) * yt::format::RS_N +
+                           (k / audioCodewordCount)];
+      }
 
+    }
     const std::vector<int16_t> pcm = yt::audio::modulate(
-        audioStream, audioSamplesFor(frames));
+        audioStream, backup ? 2 * yt::audio::SAMPLE_RATE : audioSamplesFor(frames));
     const std::string wav = this->options.outputFile + ".audio-tmp.wav";
     std::error_code ignore;
     if (!yt::audio::writeWav(wav, pcm)) {
       fail("Could not write the audio track to " + wav);
     }
-    const bool muxed = yt::ffmpeg::mux(this->options.outputFile, wav);
+    const bool muxed = yt::ffmpeg::mux(this->options.outputFile, wav, backup);
     std::filesystem::remove(wav, ignore);
     if (!muxed) {
       std::filesystem::remove(this->options.outputFile, ignore);

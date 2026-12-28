@@ -21,11 +21,50 @@ $env:OUTPUT_DIR = "$PWD\files"
 .\build-win\Release\yt-storage.exe
 ```
 
-In the CLI, the `COOKIES` variable sets an optional path to a cookies file. Mode 2 gets direct HTTPS links and reads frames as they arrive. You still need traffic for all required frames. If part of the file is stored in audio, FFmpeg extracts a temporary WAV separately after the frames are read. In new recordings, data in audio is off by default. To turn it on, check "Data in audio" or set `AUDIO=1`.
+In the CLI, the `COOKIES` variable sets an optional path to a cookies file. Mode 2 gets direct HTTPS links and reads frames as they arrive. You still need traffic for all required frames. If part of the file is stored in audio, FFmpeg extracts a temporary WAV separately after the frames are read. The GUI enables **Audio header backup** for MP4 by default. The CLI opts in with `AUDIO=1`. New backups are only read when the visual header is damaged or when verifying a new encode.
 
 By default, 191 data bytes have 64 correction bytes. This can repair up to 32 damaged bytes in each block. If a streaming restore fails, look for a `.partial` file in the output folder. It failed the check or was not written fully. On cancel, temporary data is deleted.
 
 For the old 0.1 format, use **Download video** and local restore. Re-encoding on YouTube can damage data irreversibly. Keep a backup and test the restore after upload.
+
+## YouTube channel window (Windows)
+
+Build the GUI, then run `.\channel\build.ps1` with Python 3.12 installed. Keep the entire generated `channel` directory beside the GUI executable. The packaged helper includes Python and the Google client libraries.
+
+1. Open **My channel → API setup**. Enable YouTube Data API v3 in your own Google Cloud project and configure the OAuth consent screen. If the project is in testing, add your Google account as a test user.
+2. Create an OAuth client of type **Desktop app** and download its JSON. Use **Connect Google** to choose the file and complete sign-in in your browser. Do not share the JSON or the local sign-in file.
+3. Use **Refresh** or **Load more** for the channel's uploads. Select a video to copy its link, open it or restore its file. Playback still uses yt-dlp. Private media may require separate cookies.
+4. Select a local library video and choose **To YouTube**. Review the account, title and visibility. Uploads default to private. Google may restrict unverified projects to private uploads. Cancel stops between chunks. Check Studio after an interruption or after the server accepts an upload.
+5. For unencrypted v7 recordings, the optional description backup contains the complete header including the original filename. Anyone with access can read it. When the picture and audio headers are both unavailable, the stream reader checks this backup. CRC32 detects accidental damage only. You can also copy the header manually and use the Studio shortcut without API setup.
+
+**Disconnect** clears the local DPAPI-protected session under `%LOCALAPPDATA%\yt-storage`. Revoke app permissions in Google Account settings if needed. The channel module requests read-only and upload access. The GUI does not use browser cookies to publish videos.
+
+## Density and streaming
+
+At 1080p, ECC 64 stores about 190 KiB per frame after the header. ECC 48 increases capacity by 8.4% and corrects up to 24 damaged bytes per codeword instead of 32. Keep ECC 64 for important uploads.
+
+**MP4 • color +50%** stores a binary value in each Y, U and V sample of an 8-bit 4:2:0 stream. Four pixels carry six bits. Version 6 interleaves bytes across planes to spread channel-specific damage across Reed-Solomon blocks. The first 192 bytes stay in luma for format detection. Windows and FFmpeg are required for writing and reading, including streaming. Set `COLOR_420=1` with standard MP4, `BITS_PER_PIXEL=1`, width divisible by 8 and height divisible by 4. Use ECC 64. Older readers cannot decode v6.
+
+A 16 MiB sample with ECC 64 at 1080p took 58 frames instead of 87. The color MP4 was 111.6 MiB. Higher density reduces duration but can increase storage and transfer costs. The sample survived local libx264 veryfast re-encoding at QP 42 and 46. YouTube processing may change chroma or resolution. Keep the original and verify a short upload before relying on this mode.
+
+**MP4 • color compact** combines `COLOR_420=1` and `COMPACT_MP4=1`. The encoder uses independent H.264 frames at QP 38, chroma QP offset +6 and fast start. It shares the v6 decoder with regular color. Choose ECC 64 for the largest correction margin. With ECC 48, color carries about 62.6% more data per frame than monochrome ECC 64.
+
+Local tests used one 16 MiB sample at 1080p and a second libx264 veryfast encode. Pass means byte-for-byte equality.
+
+| Profile | Upload size | QP 42 | QP 46 |
+| --- | ---: | --- | --- |
+| Color ECC 64 | 111.6 MiB | Pass | Pass |
+| Color compact ECC 64 | 80.6 MiB | Pass | Pass |
+| Color ECC 48 | 104.0 MiB | Pass | 1,804 lost blocks |
+| Color compact ECC 48 | 75.0 MiB | Pass | 2,265 lost blocks |
+
+These local tests do not predict a particular YouTube transcode. The regular color profile with ECC 64 also passed a separate 1080p YouTube test. Compact color and ECC 48 still need upload verification.
+
+The console reports cumulative video timing after header and password handling. Frame input includes network waits, video decoding and frame preparation. RS decode measures the main parallel correction pass. Other time includes unpacking bytes, recovery retries, decryption, checksums and writing. Peak repairs and the count of blocks above 24 are diagnostic indicators, not a simulation of another ECC setting.
+
+**Experimental 2-bit MP4 (CLI only)** uses four brightness levels and doubles payload density at equal ECC. Select standard MP4 with `BITS_PER_PIXEL=2` in the CLI. A 16 MiB sample took 44 frames instead of 87 with ECC 64. Local H.264 re-encoding at QP 32 passed, but QP 36 failed. A 1080p YouTube H.264 test lost over 99% of blocks. Use 1-bit MOV with ECC 64 for uploads. The GUI stops severely damaged 2-bit streams after checking at least 4096 blocks if over 90% were lost. CLI mode 2 continues for partial recovery. Fewer frames do not guarantee a smaller video.
+
+Windows streaming uses one connection by default. Enable **Parallel YT** for four concurrent HTTPS range requests. Performance depends on the network and server. If a transfer fails midstream, retry with this option off. The decoder receives them in order. If parallel startup fails, the app retries with a single stream. When direct FFmpeg startup fails in single-connection mode, the app tries sequential HTTP ranges to preserve raw YUV planes. Set `CONNECTIONS=1` for direct streaming or choose 2–8 for parallel requests in CLI mode 2.
 
 ## Password protection
 
@@ -35,7 +74,9 @@ In the GUI, check **Require password** in the converter or library before you ad
 
 In the CLI, set the `PASSWORD` variable for mode 0 to encrypt with a password. For mode 1 or 2, set `PASSWORD` to skip the prompt. Without `PASSWORD`, the CLI asks for the password on the console only when the video is protected.
 
-When a password is set, the video header is version 5 (192 bytes) and holds the salt, the nonce and a key check. A video without a password keeps header version 4, and older videos still restore without a password.
+New videos use UTF-8 passwords and preserve surrounding spaces. Older Windows videos use the original system code page. The filename remains visible. CRC32 detects accidental damage and does not authenticate the file.
+
+Password-protected headers (v5 and later) store a salt, nonce and key check. The same password is required when recovering a header from audio.
 
 ## Description
 
@@ -123,8 +164,8 @@ Execute the program:
 > - `WIDTH`: The width of the output video (defaults to `1920`)
 > - `HEIGHT`: The height of the output video (defaults to `1080`)
 > - `FPS`: The frames per second of the output video (defaults to `30`)
-> - `ECC`: Reed-Solomon parity bytes per 255-symbol block: `0`, `16`, `32` or `64` (default)
-> - `AUDIO`: Set to `1` to store the file tail in audio (default `0`)
+> - `ECC`: Reed-Solomon parity bytes per 255-symbol block: `0`, `16`, `32`, `48` or `64` (default)
+> - `AUDIO`: Use `1` for a header backup, `0` for no audio (CLI default) or `legacy` for the previous file-tail format.
 > - `VERIFY`: Set to `0` to skip decoding the produced video again (faster, no safety net)
 > - `YT_FFMPEG`: Path to the ffmpeg executable used to mux and extract the audio track
 
@@ -184,7 +225,13 @@ The first 144 bytes of a version 4 video are a header, written one bit per pixel
 
 The payload follows the header: the file is split into 191-byte blocks by default, each block gets 64 parity bytes, and groups of 32 codewords are interleaved so neighbouring pixels belong to different codewords. A localised defect (a compression artefact, a damaged block, a re-encode) is therefore spread over the group instead of destroying one block.
 
-### The audio data track
+### Audio header backup
+
+For MP4 files lasting at least two seconds, **Audio header backup** writes a v7 header with the resolution, color mode, file metadata, optional password parameters and a separate header CRC32. A two-second AAC track carries a copy in a 255-byte Reed-Solomon codeword with 60 parity bytes. The file remains entirely in the picture. A missing audio track is harmless when the video header is intact. The backup cannot replace missing frames or repair payload errors. Do not remove the original until the uploaded stream has passed verification.
+
+Older apps cannot read v7. Disable backup for MOV or to write earlier formats. Short clips skip backup automatically. Test with `python tests/audio_backup.py build-win/Release/yt-storage.exe`.
+
+### Legacy audio data track (AUDIO=legacy)
 
 When enabled, the tail of the file travels in the audio track. OpenCV cannot write audio, so the encoder shells out to `ffmpeg` (looked up through `YT_FFMPEG`, next to the executable, then `PATH`) to mux the picture with an AAC track.
 
@@ -214,7 +261,7 @@ MPEG-4 part 2 through OpenCV, 1920x1080, 30 fps:
 | video size for 10 MB | ~77 MB (computed from the layout) | 42.6 MB |
 | encode + verify | — | 3.3 s |
 
-With the optional audio track enabled the same 10 MB file comes out as 47 frames and 44.4 MB: the 446 bytes carried by the audio channel cost about 30 KB, or 0.07% of the file. With `AUDIO=0` the video is 44.39 MB, so the audio channel is effectively free.
+With the legacy audio track enabled the same 10 MB file comes out as 47 frames and 44.4 MB: the 446 bytes carried by the audio channel cost about 30 KB, or 0.07% of the file. With `AUDIO=0` the video is 44.39 MB, so the audio channel is effectively free.
 
 ### Ideas that were tested and dropped
 

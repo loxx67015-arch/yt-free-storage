@@ -23,6 +23,25 @@
 
 namespace {
 
+bool readAudioHeader(const std::string &source, yt::format::Header &header) {
+  if (source.empty() || !yt::ffmpeg::available()) return false;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto dir = fs::temp_directory_path() / ("yt-storage-header-" +
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  if (!fs::create_directory(dir, ec)) return false;
+  const auto wav = (dir / "prefix.wav").string();
+  std::vector<int16_t> pcm;
+  const bool ok = yt::ffmpeg::extractAudio(source, wav, true) && yt::audio::readWav(wav, pcm);
+  fs::remove(wav, ec);
+  fs::remove(dir, ec);
+  std::vector<unsigned char> packet;
+  if (!ok || !yt::audio::demodulate(pcm, yt::format::RS_N, packet) ||
+      yt::ReedSolomon(60).decode(packet.data()) < 0 || packet[8] != 7)
+    return false;
+  return header.parse(packet.data(), yt::format::HEADER_BYTES_V5);
+}
+
 // Format 0.1 stored every bit seven times.
 const int LEGACY_REPEAT = 7;
 
@@ -39,13 +58,18 @@ public:
   explicit FrameSampler(cv::VideoCapture &capture) : capture_(capture) {}
 
 #ifdef _WIN32
-  bool connect(const std::string &url) {
+  bool connect(const std::string &url, int rangeWorkers = 0) {
     reader_ = std::make_unique<yt::ffmpeg::Reader>();
-    if (reader_->start(url)) return true;
+    if (reader_->start(url, rangeWorkers)) return true;
     reader_.reset();
     return false;
   }
   void disconnect() { reader_.reset(); }
+  void enableColor() {
+    if (!reader_) fail("Color 4:2:0 requires raw FFmpeg decoding. Check FFmpeg and retry.");
+    color_ = true;
+    unpackColor();
+  }
 #endif
 
   bool begin(int &width, int &height) {
@@ -58,6 +82,8 @@ public:
   }
 
   // Number of pixels read so far.
+  using Clock = std::chrono::steady_clock;
+  Clock::duration inputTime{};
   uint64_t consumed() const { return consumed_; }
 
   bool nextSymbol(int bitsPerPixel, int &symbol) {
@@ -124,14 +150,36 @@ public:
 private:
 #ifdef _WIN32
   std::unique_ptr<yt::ffmpeg::Reader> reader_;
-  std::vector<unsigned char> grayBytes_;
+  void unpackColor() {
+    const size_t luma = static_cast<size_t>(width_) * height_;
+    if (luma < 1536 || luma % 32) fail("Unsupported color frame dimensions");
+    samples_.resize(planeBytes_.size());
+    yt::format::mapColor420(luma, [&](size_t stream, size_t plane, size_t n) {
+      std::memcpy(samples_.data() + stream, planeBytes_.data() + plane, n);
+    });
+    pixels_ = samples_.data();
+    pixelCount_ = samples_.size();
+  }
+  std::vector<unsigned char> samples_;
+  bool color_ = false;
+  std::vector<unsigned char> planeBytes_;
 #endif
   bool load() {
+    const auto before = Clock::now();
+    const bool ok = readFrame();
+    inputTime += Clock::now() - before;
+    return ok;
+  }
+  bool readFrame() {
 #ifdef _WIN32
     if (reader_) {
-      if (!reader_->read(grayBytes_, width_, height_)) return false;
-      pixels_ = grayBytes_.data();
-      pixelCount_ = grayBytes_.size();
+      if (!reader_->read(planeBytes_, width_, height_)) return false;
+      pixels_ = planeBytes_.data();
+      pixelCount_ = static_cast<size_t>(width_) * height_;
+      // Convert limited-range luma back to the levels expected by older formats.
+      cv::Mat y(height_, width_, CV_8UC1, planeBytes_.data());
+      y.convertTo(y, CV_8U, 255.0 / 219.0, -16.0 * 255.0 / 219.0);
+      if (color_) unpackColor();
       position_ = 0;
       return true;
     }
@@ -355,9 +403,29 @@ void yt::Decrypter::decrypt(yt::options &options) {
   bool ready = false;
   if (streaming) {
 #ifdef _WIN32
-    logger::info("FFmpeg: opening HTTPS stream, waiting for first frame (network timeout 120 s, reconnect enabled)");
-    ready = sampler.connect(options.videoUrl) && sampler.begin(width, height);
-    if (!ready) sampler.disconnect();
+    if (options.connections > 1) {
+      logger::info("Trying parallel HTTPS ranges: " +
+                   std::to_string(std::min(options.connections, 8)) + " connections");
+      ready = sampler.connect(options.videoUrl, options.connections) &&
+              sampler.begin(width, height);
+      if (!ready) {
+        sampler.disconnect();
+        checkCancelled();
+        logger::warning("Parallel input unavailable. Using direct HTTPS");
+      }
+    }
+    if (!ready) {
+      logger::info("FFmpeg: opening direct HTTPS stream (network timeout 120 s)");
+      ready = sampler.connect(options.videoUrl) && sampler.begin(width, height);
+      if (!ready) sampler.disconnect();
+    }
+    // BGR fallback discards the original 4:2:0 planes required by v6.
+    if (!ready && options.connections <= 1) {
+      checkCancelled();
+      logger::warning("Direct stream unavailable. Retrying through a single HTTP range worker");
+      ready = sampler.connect(options.videoUrl, 1) && sampler.begin(width, height);
+      if (!ready) sampler.disconnect();
+    }
 #endif
     checkCancelled();
     if (!ready) {
@@ -371,8 +439,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
     if (!ready) fail("No video frames from FFmpeg or OpenCV. Check network and YouTube access.");
   } else {
 #ifdef _WIN32
-    const auto ext = std::filesystem::path(options.inputFile).extension().string();
-    if (ext == ".mov" || ext == ".MOV") {
+    if (brewtils::os::file::exists(options.inputFile)) {
       ready = sampler.connect(std::filesystem::absolute(options.inputFile).string()) &&
               sampler.begin(width, height);
       if (!ready) sampler.disconnect();
@@ -421,15 +488,46 @@ void yt::Decrypter::decrypt(yt::options &options) {
 
   yt::format::Header header;
   if (!header.parse(rawHeader, headerBytes)) {
-    if (streaming) {
+    logger::warning("Video header damaged. Checking the audio backup");
+    checkCancelled();
+    const bool fromAudio = readAudioHeader(streaming ? options.audioUrl : options.inputFile, header);
+    if (fromAudio || (streaming && options.descriptionHeader.size() == sizeof(rawHeader) &&
+        header.parse(reinterpret_cast<const unsigned char *>(options.descriptionHeader.data()),
+                     options.descriptionHeader.size()) && header.version == 7 && !header.encrypted)) {
+      // The damaged version byte may have made us consume only 128 or 144 bytes.
+      for (size_t bit = headerBytes * 8; bit < yt::format::HEADER_BYTES_V5 * 8; ++bit) {
+        int ignored;
+        if (!sampler.nextSymbol(1, ignored)) fail("Truncated video header");
+      }
+      logger::info(fromAudio ? "Recovered header from audio. Header CRC32 verified" :
+                   "Recovered header from description. Header CRC32 verified");
+    } else if (streaming || version == 7 || (rawHeader[11] & 0xFE) == 0xA0) {
       fail("Invalid yt-storage header at " + std::to_string(width) + "x" +
            std::to_string(height) + ". Possible transcoding damage or legacy format.");
+    } else {
+      restoreLegacy(this->cap, this->options);
+      options = this->options;
+      return;
     }
-    restoreLegacy(this->cap, this->options);
-    options = this->options;
-    return;
+  } else if (header.version == 7 && options.verifyOnly) {
+    yt::format::Header mirror;
+    unsigned char copy[yt::format::HEADER_BYTES_V5]{};
+    if (!readAudioHeader(options.inputFile, mirror)) fail("Audio header backup failed verification");
+    mirror.serialise(copy);
+    if (std::memcmp(copy, rawHeader, sizeof(copy))) fail("Audio and video headers differ");
+    logger::info("Audio backup verified against video header");
   }
-
+  if (header.version == 7 && (header.width != static_cast<unsigned>(width) ||
+                              header.height != static_cast<unsigned>(height)))
+    fail("Wrong resolution. Select " + std::to_string(header.width) + "x" + std::to_string(header.height));
+  if (header.color420) {
+#ifdef _WIN32
+    sampler.enableColor();
+    logger::info("Reading planar YUV 4:2:0 payload (1.5 bits/pixel)");
+#else
+    fail("Color 4:2:0 requires the Windows FFmpeg reader");
+#endif
+  }
   logger::info("Header v" + std::to_string(header.version) +
                ", blocks: " + std::to_string(header.codewords) +
                ", bits/pixel: " + std::to_string(header.bitsPerPixel));
@@ -438,7 +536,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
   if (header.encrypted) {
     std::string password = this->options.password;
     if (password.empty() && this->options.requestPassword) {
-      password = this->options.requestPassword();
+      password = this->options.requestPassword(header.utf8Password);
     }
     if (password.empty()) {
       fail("This video is password protected. Enter the password to restore it.");
@@ -451,7 +549,6 @@ void yt::Decrypter::decrypt(yt::options &options) {
       fail("Wrong password");
     }
     cipher = yt::crypto::Cipher(key, header.nonce);
-    this->options.password = password;
     logger::info("Password accepted, decrypting payload");
   }
   yt::ReedSolomon rs(header.eccParity);
@@ -467,7 +564,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
     fail("The header is inconsistent (codeword count)");
   }
 
-  if (streaming && (header.fileName.find_first_of("\\/:*?\"<>|") != std::string::npos ||
+  if (header.fileName.empty() || (header.fileName.find_first_of("\\/:*?\"<>|") != std::string::npos ||
                     header.fileName.find('\0') != std::string::npos ||
                     header.fileName.back() == '.' || header.fileName.back() == ' ')) {
     fail("Unsafe file name in stream");
@@ -485,6 +582,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
   const bool writeOutput = !this->options.verifyOnly;
   std::ofstream output;
   if (writeOutput) {
+    if (std::filesystem::exists(target)) fail("File already exists: " + target);
     const std::string directory = directoryOf(target);
     if (!directory.empty()) {
       std::error_code error;
@@ -532,6 +630,10 @@ void yt::Decrypter::decrypt(yt::options &options) {
 
   using Clock = std::chrono::steady_clock;
   const auto started = Clock::now();
+  const auto initialInput = sampler.inputTime;
+  auto eccTime = Clock::duration::zero();
+  int maxRepairs = 0;
+  uint64_t over24 = 0;
   auto lastReport = started;
   const uint64_t stripes = header.codewords / yt::format::INTERLEAVE;
   for (uint64_t firstStripe = 0; firstStripe < stripes;
@@ -561,6 +663,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
       }
     }
 
+    const auto eccStart = Clock::now();
     // Reuse OpenCV workers across batches and assign contiguous codewords.
     cv::parallel_for_(cv::Range(0, static_cast<int>(codewordCount)),
                       [&](const cv::Range &range) {
@@ -575,6 +678,7 @@ void yt::Decrypter::decrypt(yt::options &options) {
         batchResults[c] = rs.decode(word);
       }
     });
+    eccTime += Clock::now() - eccStart;
     for (size_t c = 0; c < codewordCount; c++) {
       if (written >= videoBytes) break;
       const size_t count = static_cast<size_t>(
@@ -596,6 +700,8 @@ void yt::Decrypter::decrypt(yt::options &options) {
         if (++brokenCodewords <= 32)
           logger::warning("Uncorrected video block at byte " + std::to_string(written));
       } else {
+        maxRepairs = std::max(maxRepairs, repaired);
+        if (repaired > 24) ++over24;
         repairedSymbols += static_cast<uint64_t>(repaired);
       }
       cipher.apply(written, data, count);
@@ -605,6 +711,18 @@ void yt::Decrypter::decrypt(yt::options &options) {
       }
       checksum = yt::format::crc32(data, count, checksum);
       written += count;
+    }
+
+    // GUI streaming only. CLI and local recovery retain the entire partial file.
+    if (streaming && options.stopOnSevereDamage && header.bitsPerPixel == 2 &&
+        rs.enabled() && written < videoBytes) {
+      const uint64_t checked = written / dataPerCodeword;
+      if (checked >= 4096 && brokenCodewords > checked * 9 / 10) {
+        fail("2-bit stream unreadable after compression: " +
+             std::to_string(brokenCodewords) + " of " + std::to_string(checked) +
+             " blocks lost. Try another rendition or re-encode the original "
+             "as 1-bit MOV with ECC 64. Use CLI mode 2 for full partial recovery.");
+      }
     }
 
     const auto now = Clock::now();
@@ -617,6 +735,16 @@ void yt::Decrypter::decrypt(yt::options &options) {
                    std::to_string(written * 1000 / ms / 1024) +
                    " KiB/s | corrected symbols: " + std::to_string(repairedSymbols) +
                    " | lost blocks: " + std::to_string(brokenCodewords));
+      if (firstStripe + stripeCount == stripes || (streaming && firstStripe != 0)) {
+        const auto inputMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            sampler.inputTime - initialInput).count();
+        const auto eccMs = std::chrono::duration_cast<std::chrono::milliseconds>(eccTime).count();
+        logger::info("Video timing (ms): frame input " + std::to_string(inputMs) +
+                     " (" + std::to_string(inputMs * 100 / ms) + "%), RS decode " +
+                     std::to_string(eccMs) + ", other " + std::to_string(ms - inputMs - eccMs) +
+                     " | peak repairs per block: " + std::to_string(maxRepairs) +
+                     " | blocks above 24: " + std::to_string(over24));
+      }
       lastReport = now;
     }
     if (this->options.progress != nullptr && videoBytes > 0) {

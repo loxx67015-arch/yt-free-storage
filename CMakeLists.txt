@@ -94,7 +94,7 @@ target_link_libraries(${PROJECT_NAME}
     ${OpenCV_LIBS}
 )
 if(WIN32)
-  target_link_libraries(${PROJECT_NAME} PRIVATE winhttp)
+  target_link_libraries(${PROJECT_NAME} PRIVATE winhttp bcrypt)
 endif()
 
 # Windows GUI application.
@@ -112,7 +112,7 @@ target_link_libraries(${PROJECT_NAME}-gui
     comdlg32
     ole32
     shell32
-    winhttp
+    winhttp bcrypt
 )
 
 if(WIN32)

@@ -41,3 +41,9 @@ third_party/
 /cookies.txt
 /gh_key
 /gh_key.pub
+
+# Google Desktop OAuth credentials
+client_secret*.json
+credentials.json
+token.json
+__pycache__/

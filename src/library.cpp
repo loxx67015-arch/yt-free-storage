@@ -1,6 +1,7 @@
 #include <yt-storage/library.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 
@@ -116,8 +117,16 @@ void library::load() {
 }
 
 bool library::save() const {
-  std::ofstream out(indexFile_, std::ios::trunc);
+  // Commit only a fully written index, keeping the previous one on failure.
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path staging(indexFile_ + ".saving-" +
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  if (!fs::create_directory(staging, ec)) return false;
+  const auto temp = staging / "index.tsv";
+  std::ofstream out(temp, std::ios::trunc);
   if (!out.good()) {
+    fs::remove(staging, ec);
     return false;
   }
   out << "file\tname\ttitle\tvideoId\tdate\tstatus\tbytes\n";
@@ -127,7 +136,12 @@ bool library::save() const {
         << '\t' << escapeField(entry.date) << '\t'
         << escapeField(entry.status) << '\t' << entry.bytes << '\n';
   }
-  return out.good();
+  out.close();
+  if (out.good()) fs::rename(temp, indexFile_, ec);
+  const bool saved = out.good() && !ec;
+  if (!saved) fs::remove(temp, ec);
+  fs::remove(staging, ec);
+  return saved;
 }
 
 void library::add(const library_entry &entry) {

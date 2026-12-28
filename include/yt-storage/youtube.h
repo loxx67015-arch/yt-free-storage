@@ -10,6 +10,10 @@ namespace youtube {
 // Restore from a YouTube URL or ID, publishing only verified output.
 void restore(const std::string &cookieFile, yt::options &options);
 
+// The companion window emits only progress percentages and validated video IDs.
+std::string channelWindow(const std::string &videoPath,
+                          const std::function<void(int)> &progress);
+
 struct upload_result {
   bool ok = false;
   std::string videoId;

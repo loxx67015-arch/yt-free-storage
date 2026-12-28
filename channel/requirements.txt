@@ -1,0 +1,4 @@
+google-api-python-client==2.204.1
+google-auth-oauthlib==1.6.0
+pyinstaller==6.22.3
+pywin32==312

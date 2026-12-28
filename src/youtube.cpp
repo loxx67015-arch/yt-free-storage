@@ -1,6 +1,7 @@
 #include <yt-storage/youtube.h>
 
 #include <yt-storage/decrypter.h>
+#include <yt-storage/format.h>
 #include <regex>
 #include <sstream>
 #include <algorithm>
@@ -484,7 +485,8 @@ bool runProcess(const std::string &command, const std::string &logFile,
 // console tool can report progress to the caller while it works.
 bool runProcessStreaming(const std::string &command, const std::string &logFile,
                          DWORD &exitCode,
-                         const std::function<void(const std::string &)> &onChunk) {
+                         const std::function<void(const std::string &)> &onChunk,
+                         bool showWindow = false) {
   std::wstring cmd = widen(command);
   SECURITY_ATTRIBUTES attributes;
   std::memset(&attributes, 0, sizeof(attributes));
@@ -506,7 +508,7 @@ bool runProcessStreaming(const std::string &command, const std::string &logFile,
   std::memset(&startup, 0, sizeof(startup));
   startup.cb = sizeof(startup);
   startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-  startup.wShowWindow = SW_HIDE;
+  startup.wShowWindow = showWindow ? SW_SHOWNORMAL : SW_HIDE;
   startup.hStdOutput = writePipe;
   startup.hStdError = writePipe;
   startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
@@ -594,6 +596,40 @@ bool unsupported(std::string &error) {
 
 namespace yt {
 namespace youtube {
+
+std::string channelWindow(const std::string &path,
+                          const std::function<void(int)> &progress) {
+#ifdef _WIN32
+  const auto dir = exeDirectory();
+  std::string command = quote(dir + "\\channel\\channel.exe");
+  if (!std::filesystem::exists(std::filesystem::u8path(dir + "\\channel\\channel.exe")))
+    throw std::runtime_error("Missing channel/channel.exe. Run channel/build.ps1.");
+  if (!path.empty()) {
+    auto absolute = std::filesystem::absolute(path);
+    if (!std::filesystem::is_regular_file(absolute))
+      throw std::runtime_error("Select an existing library video");
+    command += " " + quote(narrow(absolute.wstring()));
+  }
+  std::string buffer, result;
+  DWORD code = 1;
+  if (!runProcessStreaming(command, "", code, [&](const std::string &chunk) {
+    buffer += chunk;
+    size_t pos;
+    while ((pos = buffer.find('\n')) != std::string::npos) {
+      auto line = buffer.substr(0, pos);
+      buffer.erase(0, pos + 1);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (std::regex_match(line, std::regex("PROGRESS [0-9]{1,3}"))) {
+        if (progress) progress(std::min(100, std::stoi(line.substr(9))));
+      } else if (std::regex_match(line, std::regex("(UPLOADED|RESTORE) [a-zA-Z0-9_-]{11}")))
+        result = line;
+    }
+  }, true) || code != 0) throw std::runtime_error("Could not run the YouTube channel window");
+  return result;
+#else
+  throw std::runtime_error("The channel window requires Windows");
+#endif
+}
 
 std::string ytDlpPath() {
 #ifdef _WIN32
@@ -860,7 +896,7 @@ void restore(const std::string &cookieFile, yt::options &options) {
       " --ignore-config --no-playlist --no-warnings --socket-timeout 20"
       // Preserve pixel detail: prefer resolution, then bitrate before codec.
       " --format-sort-force -S res,vbr,fps,abr"
-      " -g -f \"bv[protocol=https]+ba[protocol=https]/bv[protocol=https]/b[protocol=https]\"";
+      " --print \"YTSDESC:%(description)j\" --print urls -f \"bv[protocol=https]+ba[protocol=https]/bv[protocol=https]/b[protocol=https]\"";
   if (!cookieFile.empty() && hasCookies(cookieFile)) {
     logger::info("YouTube: using local session cookies");
     command += " --cookies " + quote(cookieFile);
@@ -883,13 +919,31 @@ void restore(const std::string &cookieFile, yt::options &options) {
   yt::options job = options;
   job.videoUrl.clear();
   job.audioUrl.clear();
+  job.descriptionHeader.clear();
   std::istringstream lines(result);
   std::string line;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("YTSDESC:", 0) == 0) {
+      std::smatch found;
+      if (std::regex_search(line, found, std::regex("YTS7:([0-9a-f]{384})"))) {
+        const auto hex = found[1].str();
+        std::string bytes;
+        for (size_t i = 0; i < hex.size(); i += 2)
+          bytes.push_back(static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        yt::format::Header info;
+        if (info.parse(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size()) &&
+            info.version == 7 && !info.encrypted) {
+          job.descriptionHeader = bytes;
+          logger::info("Description backup: " + std::to_string(info.dataBytes) + " bytes, " +
+                       std::to_string(info.width) + "x" + std::to_string(info.height));
+        }
+      }
+      continue;
+    }
     if (line.rfind("https://", 0) != 0) continue;
     if (job.videoUrl.empty()) job.videoUrl = line;
-    else { job.audioUrl = line; break; }
+    else if (job.audioUrl.empty()) job.audioUrl = line;
   }
   if (job.videoUrl.empty()) throw std::runtime_error("No direct video stream");
   const std::regex itag(R"([?&/]itag[=/]([0-9]+))");
